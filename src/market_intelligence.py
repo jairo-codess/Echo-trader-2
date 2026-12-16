@@ -71,7 +71,9 @@ def classify_data(timestamp, session, feed_used):
 
     age_seconds = max(
         0,
-        (now - timestamp.astimezone(timezone.utc)).total_seconds()
+        (
+            now - timestamp.astimezone(timezone.utc)
+        ).total_seconds()
     )
 
     same_trading_date = (
@@ -111,6 +113,7 @@ def classify_data(timestamp, session, feed_used):
             )
 
     else:
+
         if session == "REGULAR":
             if age_seconds <= 120:
                 status = "LIVE"
@@ -152,6 +155,7 @@ def classify_data(timestamp, session, feed_used):
 
 
 def get_stock_data(symbol, market_status):
+
     if not ALPACA_API_KEY or not ALPACA_SECRET_KEY:
         raise ValueError("Alpaca credentials are missing.")
 
@@ -165,63 +169,101 @@ def get_stock_data(symbol, market_status):
 
     session = market_status.get("session", "UNKNOWN")
 
-    # First attempt: real-time IEX data.
-    iex_df = fetch_bars(
-        client,
-        symbol,
-        start_time,
-        now,
-        DataFeed.IEX
-    )
+    # --------------------------------------------------
+    # REQUEST IEX
+    # --------------------------------------------------
 
-    selected_df = pd.DataFrame()
-    feed_used = None
+    iex_df = pd.DataFrame()
+    iex_error = None
+    iex_timestamp = None
+
+    try:
+        iex_df = fetch_bars(
+            client,
+            symbol,
+            start_time,
+            now,
+            DataFeed.IEX
+        )
+
+        if iex_df.empty:
+            iex_error = "IEX request succeeded but returned no candles."
+        else:
+            iex_timestamp = iex_df.index[-1].to_pydatetime()
+
+    except Exception as error:
+        iex_error = str(error)
+
+    # --------------------------------------------------
+    # REQUEST SIP
+    # --------------------------------------------------
+
+    sip_df = pd.DataFrame()
+    sip_error = None
+    sip_timestamp = None
+
+    # Historical SIP requests must end at least 15 minutes ago
+    # on the free/basic data plan.
+    sip_end_time = now - timedelta(minutes=16)
+
+    try:
+        sip_df = fetch_bars(
+            client,
+            symbol,
+            start_time,
+            sip_end_time,
+            DataFeed.SIP
+        )
+
+        if sip_df.empty:
+            sip_error = "SIP request succeeded but returned no candles."
+        else:
+            sip_timestamp = sip_df.index[-1].to_pydatetime()
+
+    except Exception as error:
+        sip_error = str(error)
+
+    # --------------------------------------------------
+    # COMPARE BOTH FEEDS
+    # --------------------------------------------------
+
+    candidates = []
 
     if not iex_df.empty:
-        iex_timestamp = iex_df.index[-1].to_pydatetime()
+        candidates.append({
+            "df": iex_df,
+            "timestamp": iex_timestamp,
+            "feed": "IEX",
+            "priority": 1,
+        })
 
-        iex_info = classify_data(
-            iex_timestamp,
-            session,
-            "IEX"
-        )
+    if not sip_df.empty:
+        candidates.append({
+            "df": sip_df,
+            "timestamp": sip_timestamp,
+            "feed": "SIP (15-minute delayed)",
+            "priority": 0,
+        })
 
-        if iex_info["data_status"] != "STALE":
-            selected_df = iex_df
-            feed_used = "IEX"
-
-    # Fallback: consolidated SIP data, at least 16 minutes delayed.
-    if selected_df.empty:
-        sip_end_time = now - timedelta(minutes=16)
-
-        try:
-            sip_df = fetch_bars(
-                client,
-                symbol,
-                start_time,
-                sip_end_time,
-                DataFeed.SIP
-            )
-
-            if not sip_df.empty:
-                selected_df = sip_df
-                feed_used = "SIP (15-minute delayed)"
-
-        except Exception:
-            # Keep IEX data available for display if SIP is unavailable.
-            if not iex_df.empty:
-                selected_df = iex_df
-                feed_used = "IEX"
-
-    # If SIP did not return usable data, retain IEX for display.
-    if selected_df.empty and not iex_df.empty:
-        selected_df = iex_df
-        feed_used = "IEX"
-
-    if selected_df.empty:
+    if not candidates:
         raise ValueError(
-            "No usable IEX or SIP market data was returned."
+            f"No market data available for {symbol}. "
+            f"IEX error: {iex_error}. "
+            f"SIP error: {sip_error}."
         )
+
+    # Choose the newest candle.
+    # If timestamps match, prefer IEX.
+    selected = max(
+        candidates,
+        key=lambda item: (
+            item["timestamp"],
+            item["priority"]
+        )
+    )
+
+    selected_df = selected["df"]
+    feed_used = selected["feed"]
 
     if len(selected_df) < 50:
         raise ValueError(
@@ -237,6 +279,27 @@ def get_stock_data(symbol, market_status):
         feed_used
     )
 
+    # Attach diagnostics to the DataFrame.
+    data_info.update({
+        "iex_error": iex_error,
+        "sip_error": sip_error,
+        "iex_latest_timestamp": (
+            iex_timestamp.isoformat()
+            if iex_timestamp else None
+        ),
+        "sip_latest_timestamp": (
+            sip_timestamp.isoformat()
+            if sip_timestamp else None
+        ),
+        "feed_error": (
+            " | ".join(
+                item for item in [iex_error, sip_error]
+                if item
+            )
+            or None
+        ),
+    })
+
     selected_df = calculate_indicators(selected_df)
     selected_df.attrs.update(data_info)
 
@@ -244,6 +307,7 @@ def get_stock_data(symbol, market_status):
 
 
 def calculate_indicators(df):
+
     df = df.copy()
 
     df["ema_9"] = df["close"].ewm(
@@ -303,13 +367,17 @@ def calculate_indicators(df):
 
     df["volume_ratio"] = (
         df["volume"]
-        / df["volume_avg"].replace(0, float("nan"))
+        / df["volume_avg"].replace(
+            0,
+            float("nan")
+        )
     )
 
     return df
 
 
 def analyze_stock(symbol, market_status):
+
     try:
         df = get_stock_data(symbol, market_status)
 
@@ -334,6 +402,19 @@ def analyze_stock(symbol, market_status):
             "feed_used",
             "Unknown"
         )
+
+        iex_error = df.attrs.get("iex_error")
+        sip_error = df.attrs.get("sip_error")
+
+        iex_latest_timestamp = df.attrs.get(
+            "iex_latest_timestamp"
+        )
+
+        sip_latest_timestamp = df.attrs.get(
+            "sip_latest_timestamp"
+        )
+
+        feed_error = df.attrs.get("feed_error")
 
         price = float(latest["close"])
         ema_9 = float(latest["ema_9"])
@@ -374,8 +455,8 @@ def analyze_stock(symbol, market_status):
 
         decision = "NO TRADE"
 
-        # Only recent IEX data can qualify for a directional signal.
-        # Delayed SIP data is for analysis and display only.
+        # Only recent IEX data during regular hours
+        # can qualify for a directional signal.
         if (
             market_status.get("session") == "REGULAR"
             and feed_used == "IEX"
@@ -397,43 +478,68 @@ def analyze_stock(symbol, market_status):
         return {
             "symbol": symbol,
             "decision": decision,
+
             "price": price,
             "ema_9": ema_9,
             "ema_21": ema_21,
             "rsi": rsi,
             "macd": macd,
             "macd_signal": macd_signal,
+
             "volume": volume,
             "volume_avg": volume_avg,
             "volume_ratio": volume_ratio,
             "volume_confirmed": volume_confirmed,
+
             "bullish_votes": bullish_votes,
             "bearish_votes": bearish_votes,
             "confidence": round(confidence, 1),
+
             "data_status": data_status,
             "candle_age": candle_age,
+
             "latest_timestamp": latest_timestamp,
             "timestamp": latest_timestamp,
+
             "feed_used": feed_used,
+
+            "iex_error": iex_error,
+            "sip_error": sip_error,
+            "iex_latest_timestamp": iex_latest_timestamp,
+            "sip_latest_timestamp": sip_latest_timestamp,
+            "feed_error": feed_error,
+
             "message": (
                 f"Analysis completed using {feed_used}."
             ),
         }
 
     except Exception as error:
+
         return {
             "symbol": symbol,
             "decision": "UNAVAILABLE",
             "data_status": "UNAVAILABLE",
             "confidence": 0,
+
             "timestamp": "Unavailable",
             "latest_timestamp": "Unavailable",
+
             "feed_used": "Unavailable",
+
+            "iex_error": None,
+            "sip_error": None,
+            "iex_latest_timestamp": None,
+            "sip_latest_timestamp": None,
+
+            "feed_error": str(error),
+            "error": str(error),
             "message": str(error),
         }
 
 
 def scan_watchlist(market_status=None):
+
     if market_status is None:
         market_status = get_market_status()
 
