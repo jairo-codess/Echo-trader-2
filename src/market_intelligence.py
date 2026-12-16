@@ -28,14 +28,42 @@ EASTERN = ZoneInfo("America/New_York")
 def format_age(seconds):
     if seconds < 60:
         return f"{int(seconds)} seconds"
+
     if seconds < 3600:
         return f"{int(seconds / 60)} minutes"
+
     if seconds < 86400:
         return f"{int(seconds / 3600)} hours"
+
     return f"{int(seconds / 86400)} days"
 
 
-def classify_data(timestamp, session):
+def fetch_bars(client, symbol, start_time, end_time, feed):
+    request = StockBarsRequest(
+        symbol_or_symbols=symbol,
+        timeframe=TimeFrame.Minute,
+        start=start_time,
+        end=end_time,
+        limit=10000,
+        feed=feed,
+    )
+
+    bars = client.get_stock_bars(request)
+    df = bars.df
+
+    if df.empty:
+        return pd.DataFrame()
+
+    if isinstance(df.index, pd.MultiIndex):
+        try:
+            df = df.xs(symbol, level="symbol")
+        except KeyError:
+            return pd.DataFrame()
+
+    return df.sort_index()
+
+
+def classify_data(timestamp, session, feed_used):
     now = datetime.now(timezone.utc)
 
     if timestamp.tzinfo is None:
@@ -51,41 +79,75 @@ def classify_data(timestamp, session):
         == now.astimezone(EASTERN).date()
     )
 
-    if session == "REGULAR":
-        if age_seconds <= 120:
-            status = "LIVE"
-        elif age_seconds <= 600:
-            status = "DELAYED"
-        else:
-            status = "STALE"
+    if feed_used == "SIP (15-minute delayed)":
 
-    elif session == "PRE-MARKET":
-        if same_trading_date and age_seconds <= 900:
-            status = "PRE-MARKET DATA"
-        elif age_seconds <= 604800:
-            status = "LAST SESSION"
-        else:
-            status = "STALE"
+        if session == "REGULAR":
+            if age_seconds <= 30 * 60:
+                status = "DELAYED"
+            else:
+                status = "STALE"
 
-    elif session == "AFTER-HOURS":
-        if same_trading_date and age_seconds <= 600:
-            status = "AFTER-HOURS DATA"
-        elif age_seconds <= 604800:
-            status = "LAST SESSION"
+        elif session == "PRE-MARKET":
+            if same_trading_date and age_seconds <= 30 * 60:
+                status = "PRE-MARKET DATA"
+            elif age_seconds <= 7 * 86400:
+                status = "LAST SESSION"
+            else:
+                status = "STALE"
+
+        elif session == "AFTER-HOURS":
+            if same_trading_date and age_seconds <= 30 * 60:
+                status = "AFTER-HOURS DATA"
+            elif age_seconds <= 7 * 86400:
+                status = "LAST SESSION"
+            else:
+                status = "STALE"
+
         else:
-            status = "STALE"
+            status = (
+                "LAST SESSION"
+                if age_seconds <= 7 * 86400
+                else "STALE"
+            )
 
     else:
-        if age_seconds <= 604800:
-            status = "LAST SESSION"
+        if session == "REGULAR":
+            if age_seconds <= 120:
+                status = "LIVE"
+            elif age_seconds <= 600:
+                status = "DELAYED"
+            else:
+                status = "STALE"
+
+        elif session == "PRE-MARKET":
+            if same_trading_date and age_seconds <= 900:
+                status = "PRE-MARKET DATA"
+            elif age_seconds <= 7 * 86400:
+                status = "LAST SESSION"
+            else:
+                status = "STALE"
+
+        elif session == "AFTER-HOURS":
+            if same_trading_date and age_seconds <= 600:
+                status = "AFTER-HOURS DATA"
+            elif age_seconds <= 7 * 86400:
+                status = "LAST SESSION"
+            else:
+                status = "STALE"
+
         else:
-            status = "STALE"
+            status = (
+                "LAST SESSION"
+                if age_seconds <= 7 * 86400
+                else "STALE"
+            )
 
     return {
         "data_status": status,
         "candle_age": format_age(age_seconds),
         "candle_age_seconds": age_seconds,
         "latest_timestamp": timestamp.isoformat(),
+        "feed_used": feed_used,
     }
 
 
@@ -98,48 +160,87 @@ def get_stock_data(symbol, market_status):
         ALPACA_SECRET_KEY
     )
 
-    end_time = datetime.now(timezone.utc)
-    start_time = end_time - timedelta(days=10)
+    now = datetime.now(timezone.utc)
+    start_time = now - timedelta(days=10)
 
-    request = StockBarsRequest(
-        symbol_or_symbols=symbol,
-        timeframe=TimeFrame.Minute,
-        start=start_time,
-        end=end_time,
-        limit=10000,
-        feed=DataFeed.IEX,
+    session = market_status.get("session", "UNKNOWN")
+
+    # First attempt: real-time IEX data.
+    iex_df = fetch_bars(
+        client,
+        symbol,
+        start_time,
+        now,
+        DataFeed.IEX
     )
 
-    bars = client.get_stock_bars(request)
-    df = bars.df
+    selected_df = pd.DataFrame()
+    feed_used = None
 
-    if df.empty:
-        raise ValueError("No market data returned.")
+    if not iex_df.empty:
+        iex_timestamp = iex_df.index[-1].to_pydatetime()
 
-    if isinstance(df.index, pd.MultiIndex):
-        try:
-            df = df.xs(symbol, level="symbol")
-        except KeyError:
-            raise ValueError(f"No data found for {symbol}.")
-
-    df = df.sort_index()
-
-    if len(df) < 50:
-        raise ValueError(
-            f"Not enough candles for analysis: {len(df)} found."
+        iex_info = classify_data(
+            iex_timestamp,
+            session,
+            "IEX"
         )
 
-    latest_timestamp = df.index[-1]
+        if iex_info["data_status"] != "STALE":
+            selected_df = iex_df
+            feed_used = "IEX"
+
+    # Fallback: consolidated SIP data, at least 16 minutes delayed.
+    if selected_df.empty:
+        sip_end_time = now - timedelta(minutes=16)
+
+        try:
+            sip_df = fetch_bars(
+                client,
+                symbol,
+                start_time,
+                sip_end_time,
+                DataFeed.SIP
+            )
+
+            if not sip_df.empty:
+                selected_df = sip_df
+                feed_used = "SIP (15-minute delayed)"
+
+        except Exception:
+            # Keep IEX data available for display if SIP is unavailable.
+            if not iex_df.empty:
+                selected_df = iex_df
+                feed_used = "IEX"
+
+    # If SIP did not return usable data, retain IEX for display.
+    if selected_df.empty and not iex_df.empty:
+        selected_df = iex_df
+        feed_used = "IEX"
+
+    if selected_df.empty:
+        raise ValueError(
+            "No usable IEX or SIP market data was returned."
+        )
+
+    if len(selected_df) < 50:
+        raise ValueError(
+            f"Not enough candles for analysis: "
+            f"{len(selected_df)} found."
+        )
+
+    latest_timestamp = selected_df.index[-1].to_pydatetime()
 
     data_info = classify_data(
-        latest_timestamp.to_pydatetime(),
-        market_status.get("session", "UNKNOWN")
+        latest_timestamp,
+        session,
+        feed_used
     )
 
-    df = calculate_indicators(df)
-    df.attrs.update(data_info)
+    selected_df = calculate_indicators(selected_df)
+    selected_df.attrs.update(data_info)
 
-    return df
+    return selected_df
 
 
 def calculate_indicators(df):
@@ -229,6 +330,11 @@ def analyze_stock(symbol, market_status):
             "Unknown"
         )
 
+        feed_used = df.attrs.get(
+            "feed_used",
+            "Unknown"
+        )
+
         price = float(latest["close"])
         ema_9 = float(latest["ema_9"])
         ema_21 = float(latest["ema_21"])
@@ -268,8 +374,11 @@ def analyze_stock(symbol, market_status):
 
         decision = "NO TRADE"
 
+        # Only recent IEX data can qualify for a directional signal.
+        # Delayed SIP data is for analysis and display only.
         if (
             market_status.get("session") == "REGULAR"
+            and feed_used == "IEX"
             and data_status == "LIVE"
             and bullish_votes == 3
             and volume_confirmed
@@ -278,6 +387,7 @@ def analyze_stock(symbol, market_status):
 
         elif (
             market_status.get("session") == "REGULAR"
+            and feed_used == "IEX"
             and data_status == "LIVE"
             and bearish_votes == 3
             and volume_confirmed
@@ -304,7 +414,10 @@ def analyze_stock(symbol, market_status):
             "candle_age": candle_age,
             "latest_timestamp": latest_timestamp,
             "timestamp": latest_timestamp,
-            "message": "Analysis completed.",
+            "feed_used": feed_used,
+            "message": (
+                f"Analysis completed using {feed_used}."
+            ),
         }
 
     except Exception as error:
@@ -315,6 +428,7 @@ def analyze_stock(symbol, market_status):
             "confidence": 0,
             "timestamp": "Unavailable",
             "latest_timestamp": "Unavailable",
+            "feed_used": "Unavailable",
             "message": str(error),
         }
 
