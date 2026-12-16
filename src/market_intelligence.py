@@ -1,93 +1,226 @@
 
-MAX_RISK_PER_TRADE = 0.005
-MAX_POSITION_FRACTION = 0.10
-MAX_DAILY_LOSS = 0.02
-MAX_DRAWDOWN = 0.10
+from datetime import datetime, timedelta, timezone
 
-DEFAULT_STOP_PERCENT = 0.01
-DEFAULT_TAKE_PROFIT_PERCENT = 0.02
+import pandas as pd
+
+from alpaca.data.historical import StockHistoricalDataClient
+from alpaca.data.requests import StockBarsRequest
+from alpaca.data.timeframe import TimeFrame
+from alpaca.data.enums import DataFeed
+from alpaca.common.enums import Sort
+
+from src.config import ALPACA_API_KEY, ALPACA_SECRET_KEY
+from src.market_status import get_market_status
 
 
-def calculate_position_size(
-    equity,
-    entry_price,
-    stop_percent=DEFAULT_STOP_PERCENT,
-    risk_percent=MAX_RISK_PER_TRADE,
-    max_position_fraction=MAX_POSITION_FRACTION
-):
-    if equity <= 0 or entry_price <= 0:
-        return {
-            "approved": False,
-            "reason": "Invalid account equity or entry price.",
-            "quantity": 0,
-            "risk_amount": 0,
-            "position_value": 0,
-            "stop_price": 0,
-            "take_profit_price": 0,
-        }
+WATCHLIST = ["NVDA", "TSLA", "AMD", "MU", "ORCL", "INTC"]
 
-    if stop_percent <= 0 or risk_percent <= 0:
-        return {
-            "approved": False,
-            "reason": "Risk percentages must be positive.",
-            "quantity": 0,
-            "risk_amount": 0,
-            "position_value": 0,
-            "stop_price": 0,
-            "take_profit_price": 0,
-        }
 
-    risk_amount = equity * risk_percent
-    max_position_value = equity * max_position_fraction
+def get_market_client():
+    if not ALPACA_API_KEY or not ALPACA_SECRET_KEY:
+        raise ValueError("Alpaca credentials are missing.")
 
-    stop_distance = entry_price * stop_percent
-
-    risk_based_quantity = int(risk_amount / stop_distance)
-    position_limited_quantity = int(
-        max_position_value / entry_price
+    return StockHistoricalDataClient(
+        ALPACA_API_KEY,
+        ALPACA_SECRET_KEY
     )
 
-    quantity = min(
-        risk_based_quantity,
-        position_limited_quantity
+
+def get_stock_data(symbol, market_status):
+    client = get_market_client()
+
+    end_time = datetime.now(timezone.utc)
+    start_time = end_time - timedelta(days=5)
+
+    request = StockBarsRequest(
+        symbol_or_symbols=symbol,
+        timeframe=TimeFrame.Minute,
+        start=start_time,
+        end=end_time,
+        limit=500,
+        sort=Sort.DESC,
+        feed=DataFeed.IEX
     )
 
-    position_value = quantity * entry_price
-    estimated_risk = quantity * stop_distance
+    response = client.get_stock_bars(request)
+    df = response.df
 
-    stop_price = entry_price * (1 - stop_percent)
-    take_profit_price = (
-        entry_price * (1 + DEFAULT_TAKE_PROFIT_PERCENT)
+    if df.empty:
+        raise ValueError(f"No market data returned for {symbol}")
+
+    if isinstance(df.index, pd.MultiIndex):
+        df = df.xs(symbol, level="symbol")
+
+    df = df.sort_index().copy()
+
+    if len(df) < 50:
+        raise ValueError(
+            f"Not enough candles for {symbol}: {len(df)}"
+        )
+
+    latest_time = df.index[-1]
+
+    if latest_time.tzinfo is None:
+        latest_time = latest_time.tz_localize("UTC")
+
+    age = datetime.now(timezone.utc) - latest_time
+
+    session = market_status["session"]
+
+    if session == "REGULAR":
+        max_age = timedelta(minutes=5)
+
+    elif session in ("PRE-MARKET", "AFTER-HOURS"):
+        max_age = timedelta(hours=12)
+
+    elif session == "CLOSED":
+        max_age = timedelta(days=7)
+
+    else:
+        raise ValueError("Market status unknown. Data rejected.")
+
+    if age > max_age:
+        raise ValueError(
+            f"Stale market data for {symbol}. "
+            f"Latest candle: {latest_time}. "
+            f"Market session: {session}"
+        )
+
+    return df
+
+
+def calculate_indicators(df):
+    df = df.copy()
+
+    df["ema_9"] = df["close"].ewm(
+        span=9,
+        adjust=False
+    ).mean()
+
+    df["ema_21"] = df["close"].ewm(
+        span=21,
+        adjust=False
+    ).mean()
+
+    delta = df["close"].diff()
+
+    gains = delta.clip(lower=0)
+    losses = -delta.clip(upper=0)
+
+    avg_gain = gains.ewm(
+        alpha=1 / 14,
+        adjust=False,
+        min_periods=14
+    ).mean()
+
+    avg_loss = losses.ewm(
+        alpha=1 / 14,
+        adjust=False,
+        min_periods=14
+    ).mean()
+
+    rs = avg_gain / avg_loss.replace(0, float("nan"))
+
+    df["rsi"] = 100 - (100 / (1 + rs))
+    df["rsi"] = df["rsi"].fillna(50)
+
+    ema_12 = df["close"].ewm(
+        span=12,
+        adjust=False
+    ).mean()
+
+    ema_26 = df["close"].ewm(
+        span=26,
+        adjust=False
+    ).mean()
+
+    df["macd"] = ema_12 - ema_26
+
+    df["macd_signal"] = df["macd"].ewm(
+        span=9,
+        adjust=False
+    ).mean()
+
+    df["volume_average"] = df["volume"].rolling(
+        20
+    ).mean()
+
+    return df
+
+
+def analyze_stock(symbol, market_status):
+    df = get_stock_data(symbol, market_status)
+    df = calculate_indicators(df)
+
+    latest = df.iloc[-1]
+
+    bullish_votes = 0
+    bearish_votes = 0
+
+    if latest["ema_9"] > latest["ema_21"]:
+        bullish_votes += 1
+    elif latest["ema_9"] < latest["ema_21"]:
+        bearish_votes += 1
+
+    if latest["macd"] > latest["macd_signal"]:
+        bullish_votes += 1
+    elif latest["macd"] < latest["macd_signal"]:
+        bearish_votes += 1
+
+    if 50 < latest["rsi"] < 75:
+        bullish_votes += 1
+    elif 25 < latest["rsi"] < 50:
+        bearish_votes += 1
+
+    volume_confirmed = (
+        pd.notna(latest["volume_average"])
+        and latest["volume"] > latest["volume_average"]
     )
 
-    if quantity < 1:
-        return {
-            "approved": False,
-            "reason": "Account size is too small for this risk setup.",
-            "quantity": 0,
-            "risk_amount": risk_amount,
-            "position_value": 0,
-            "stop_price": stop_price,
-            "take_profit_price": take_profit_price,
-        }
+    agreement = max(bullish_votes, bearish_votes) * 25
+
+    if bullish_votes == 3 and volume_confirmed:
+        decision = "LONG"
+
+    elif bearish_votes == 3 and volume_confirmed:
+        decision = "SHORT"
+
+    else:
+        decision = "NO TRADE"
 
     return {
-        "approved": True,
-        "reason": "Position sizing calculation passed.",
-        "quantity": quantity,
-        "risk_amount": estimated_risk,
-        "position_value": position_value,
-        "stop_price": stop_price,
-        "take_profit_price": take_profit_price,
+        "symbol": symbol,
+        "price": float(latest["close"]),
+        "ema_9": float(latest["ema_9"]),
+        "ema_21": float(latest["ema_21"]),
+        "rsi": float(latest["rsi"]),
+        "macd": float(latest["macd"]),
+        "volume": int(latest["volume"]),
+        "volume_confirmed": bool(volume_confirmed),
+        "decision": decision,
+        "confidence": int(agreement),
+        "timestamp": str(df.index[-1]),
+        "market_session": market_status["session"],
     }
 
 
-def get_risk_settings():
-    return {
-        "max_risk_per_trade": MAX_RISK_PER_TRADE,
-        "max_position_fraction": MAX_POSITION_FRACTION,
-        "max_daily_loss": MAX_DAILY_LOSS,
-        "max_drawdown": MAX_DRAWDOWN,
-        "stop_percent": DEFAULT_STOP_PERCENT,
-        "take_profit_percent": DEFAULT_TAKE_PROFIT_PERCENT,
-    }
+def scan_watchlist():
+    results = []
+    market_status = get_market_status()
+
+    for symbol in WATCHLIST:
+        try:
+            results.append(
+                analyze_stock(symbol, market_status)
+            )
+
+        except Exception as error:
+            results.append({
+                "symbol": symbol,
+                "decision": "UNAVAILABLE",
+                "confidence": 0,
+                "error": str(error),
+                "market_session": market_status["session"],
+            })
+
+    return results
