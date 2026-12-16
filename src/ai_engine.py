@@ -1,5 +1,5 @@
 
-# Commit message: Integrate market confirmation into AI ranking
+# Commit message: Integrate volatility filtering into AI ranking
 
 import math
 
@@ -9,6 +9,7 @@ from src.market_confirmation import (
     analyze_market_confirmation,
     confirm_trade_direction,
 )
+from src.volatility_engine import volatility_trade_filter
 
 
 def _number(value):
@@ -135,6 +136,7 @@ def rank_opportunities(results, market_status=None):
         results = []
 
     results = list(results)
+
     market_status = (
         market_status if isinstance(market_status, dict) else {}
     )
@@ -181,6 +183,36 @@ def rank_opportunities(results, market_status=None):
             })
             continue
 
+        # Require volatility information to be available.
+        volatility = result.get("volatility")
+
+        if not isinstance(volatility, dict):
+            rejected.append({
+                "symbol": symbol,
+                "reason": "Volatility analysis is missing.",
+            })
+            continue
+
+        # Reject elevated, extreme, unavailable, or invalid volatility.
+        volatility_check = volatility_trade_filter(volatility)
+
+        if not isinstance(volatility_check, dict):
+            rejected.append({
+                "symbol": symbol,
+                "reason": "Volatility filter returned an invalid result.",
+            })
+            continue
+
+        if not volatility_check.get("approved", False):
+            rejected.append({
+                "symbol": symbol,
+                "reason": volatility_check.get(
+                    "reason",
+                    "Volatility filter rejected this opportunity.",
+                ),
+            })
+            continue
+
         # Require SPY and QQQ to confirm direction.
         direction_check = confirm_trade_direction(
             decision,
@@ -207,6 +239,7 @@ def rank_opportunities(results, market_status=None):
             **result,
             **scoring,
             "validation": validation,
+            "volatility_filter": volatility_check,
             "market_confirmation": direction_check,
         })
 
@@ -215,12 +248,18 @@ def rank_opportunities(results, market_status=None):
         reverse=True,
     )
 
+    volatility_rejected = sum(
+        1 for item in rejected
+        if "volatility" in item.get("reason", "").lower()
+    )
+
     return {
         "regime": regime,
         "market_confirmation": confirmation,
         "ranked": ranked,
         "qualified_count": len(ranked),
         "rejected": rejected,
+        "volatility_rejected_count": volatility_rejected,
         "all_results": results,
         "status": (
             "READY" if ranked else "NO QUALIFIED OPPORTUNITIES"
