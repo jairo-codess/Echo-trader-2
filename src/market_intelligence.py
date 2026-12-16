@@ -30,7 +30,7 @@ def get_stock_data(symbol, market_status):
     client = get_market_client()
 
     end_time = datetime.now(timezone.utc)
-    start_time = end_time - timedelta(days=5)
+    start_time = end_time - timedelta(days=10)
 
     request = StockBarsRequest(
         symbol_or_symbols=symbol,
@@ -63,28 +63,63 @@ def get_stock_data(symbol, market_status):
     if latest_time.tzinfo is None:
         latest_time = latest_time.tz_localize("UTC")
 
-    age = datetime.now(timezone.utc) - latest_time
+    latest_time = latest_time.to_pydatetime()
+    now = datetime.now(timezone.utc)
 
+    if latest_time > now + timedelta(minutes=1):
+        raise ValueError(
+            f"Future-dated market data rejected for {symbol}."
+        )
+
+    age = now - latest_time
     session = market_status["session"]
 
     if session == "REGULAR":
         max_age = timedelta(minutes=5)
 
-    elif session in ("PRE-MARKET", "AFTER-HOURS"):
-        max_age = timedelta(hours=12)
+    elif session == "PRE-MARKET":
+        # Previous-session closing data is normal overnight.
+        max_age = timedelta(hours=72)
+
+    elif session == "AFTER-HOURS":
+        max_age = timedelta(hours=3)
 
     elif session == "CLOSED":
         max_age = timedelta(days=7)
 
     else:
-        raise ValueError("Market status unknown. Data rejected.")
+        raise ValueError(
+            "Market status unknown. Data rejected."
+        )
 
     if age > max_age:
         raise ValueError(
             f"Stale market data for {symbol}. "
             f"Latest candle: {latest_time}. "
+            f"Data age: {age}. "
             f"Market session: {session}"
         )
+
+    # During regular hours, old-session data is never accepted.
+    if session == "REGULAR":
+        last_session_date = market_status.get(
+            "last_session_date"
+        )
+
+        if last_session_date:
+            candle_date = latest_time.astimezone(
+                timezone.utc
+            ).date()
+
+            expected_date = datetime.fromisoformat(
+                str(last_session_date)
+            ).date()
+
+            if candle_date != expected_date:
+                raise ValueError(
+                    f"Data is not from the current trading session "
+                    f"for {symbol}."
+                )
 
     return df
 
@@ -119,7 +154,10 @@ def calculate_indicators(df):
         min_periods=14
     ).mean()
 
-    rs = avg_gain / avg_loss.replace(0, float("nan"))
+    rs = avg_gain / avg_loss.replace(
+        0,
+        float("nan")
+    )
 
     df["rsi"] = 100 - (100 / (1 + rs))
     df["rsi"] = df["rsi"].fillna(50)
@@ -177,9 +215,16 @@ def analyze_stock(symbol, market_status):
         and latest["volume"] > latest["volume_average"]
     )
 
-    agreement = max(bullish_votes, bearish_votes) * 25
+    agreement = max(
+        bullish_votes,
+        bearish_votes
+    ) * 25
 
-    if bullish_votes == 3 and volume_confirmed:
+    # No directional signals outside regular market hours.
+    if market_status["session"] != "REGULAR":
+        decision = "NO TRADE"
+
+    elif bullish_votes == 3 and volume_confirmed:
         decision = "LONG"
 
     elif bearish_votes == 3 and volume_confirmed:
