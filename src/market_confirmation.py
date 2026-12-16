@@ -1,38 +1,108 @@
 
+# Commit message: Strengthen SPY and QQQ market confirmation
+
+import math
+
 from src.market_intelligence import get_stock_data
 
 
-MARKET_SYMBOLS = ["SPY", "QQQ"]
+MARKET_SYMBOLS = ("SPY", "QQQ")
+
+
+def _finite_number(value):
+    if isinstance(value, bool):
+        return False
+
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def analyze_market_symbol(symbol, market_status):
+    symbol = str(symbol).strip().upper()
+
+    if symbol not in MARKET_SYMBOLS:
+        return {
+            "symbol": symbol,
+            "eligible": False,
+            "direction": "UNCONFIRMED",
+            "reason": "Symbol is not an approved market confirmation instrument.",
+        }
+
+    if not isinstance(market_status, dict):
+        return {
+            "symbol": symbol,
+            "eligible": False,
+            "direction": "UNCONFIRMED",
+            "reason": "Market status is invalid.",
+        }
+
+    if market_status.get("session") != "REGULAR":
+        return {
+            "symbol": symbol,
+            "eligible": False,
+            "direction": "UNCONFIRMED",
+            "reason": "Regular market session is not active.",
+        }
+
     try:
         df = get_stock_data(symbol, market_status)
 
         if df is None or len(df) < 30:
             return {
                 "symbol": symbol,
-                "direction": "UNCONFIRMED",
                 "eligible": False,
-                "reason": "Not enough market data.",
+                "direction": "UNCONFIRMED",
+                "reason": "Insufficient market data.",
             }
 
-        diagnostics = getattr(df, "attrs", {})
-        feed_used = diagnostics.get("feed_used")
-        data_status = diagnostics.get("data_status")
+        diagnostics = df.attrs or {}
 
-        if feed_used != "IEX" or data_status != "LIVE":
+        if diagnostics.get("feed_used") != "IEX":
             return {
                 "symbol": symbol,
-                "direction": "UNCONFIRMED",
                 "eligible": False,
-                "reason": "Requires live IEX market data.",
+                "direction": "UNCONFIRMED",
+                "reason": "Market confirmation requires IEX data.",
+            }
+
+        if diagnostics.get("data_status") != "LIVE":
+            return {
+                "symbol": symbol,
+                "eligible": False,
+                "direction": "UNCONFIRMED",
+                "reason": "Market confirmation data is not live.",
             }
 
         latest = df.iloc[-1]
 
-        ema_9 = float(latest["ema_9"])
-        ema_21 = float(latest["ema_21"])
+        ema_9 = latest.get("ema_9")
+        ema_21 = latest.get("ema_21")
+        close = latest.get("close")
+
+        if not all(
+            _finite_number(value)
+            for value in (ema_9, ema_21, close)
+        ):
+            return {
+                "symbol": symbol,
+                "eligible": False,
+                "direction": "UNCONFIRMED",
+                "reason": "Invalid market indicators.",
+            }
+
+        ema_9 = float(ema_9)
+        ema_21 = float(ema_21)
+        close = float(close)
+
+        if close <= 0 or ema_9 <= 0 or ema_21 <= 0:
+            return {
+                "symbol": symbol,
+                "eligible": False,
+                "direction": "UNCONFIRMED",
+                "reason": "Invalid market prices.",
+            }
 
         if ema_9 > ema_21:
             direction = "BULLISH"
@@ -43,17 +113,20 @@ def analyze_market_symbol(symbol, market_status):
 
         return {
             "symbol": symbol,
-            "direction": direction,
             "eligible": True,
-            "reason": "Live market trend evaluated.",
+            "direction": direction,
+            "ema_9": ema_9,
+            "ema_21": ema_21,
+            "price": close,
+            "reason": "Market data passed confirmation checks.",
         }
 
-    except Exception as error:
+    except Exception:
         return {
             "symbol": symbol,
-            "direction": "UNCONFIRMED",
             "eligible": False,
-            "reason": f"Market check failed: {error}",
+            "direction": "UNCONFIRMED",
+            "reason": "Market confirmation request failed.",
         }
 
 
@@ -63,46 +136,68 @@ def analyze_market_confirmation(market_status):
         for symbol in MARKET_SYMBOLS
     ]
 
-    eligible = all(item["eligible"] for item in results)
+    if not all(result["eligible"] for result in results):
+        return {
+            "confirmed": False,
+            "direction": "UNCONFIRMED",
+            "results": results,
+            "reason": "One or more market instruments failed validation.",
+        }
 
-    if not eligible:
-        regime = "UNCONFIRMED"
-        reason = "Both SPY and QQQ need eligible live data."
+    directions = [
+        result["direction"]
+        for result in results
+    ]
 
+    if directions == ["BULLISH", "BULLISH"]:
+        direction = "BULLISH"
+    elif directions == ["BEARISH", "BEARISH"]:
+        direction = "BEARISH"
     else:
-        directions = [item["direction"] for item in results]
-
-        if directions == ["BULLISH", "BULLISH"]:
-            regime = "BULLISH"
-            reason = "SPY and QQQ both confirm bullish direction."
-
-        elif directions == ["BEARISH", "BEARISH"]:
-            regime = "BEARISH"
-            reason = "SPY and QQQ both confirm bearish direction."
-
-        else:
-            regime = "MIXED"
-            reason = "SPY and QQQ do not agree."
+        direction = "MIXED"
 
     return {
-        "regime": regime,
-        "eligible": eligible,
-        "reason": reason,
-        "symbols": results,
+        "confirmed": direction in ("BULLISH", "BEARISH"),
+        "direction": direction,
+        "results": results,
+        "reason": (
+            "SPY and QQQ agree."
+            if direction in ("BULLISH", "BEARISH")
+            else "SPY and QQQ do not agree."
+        ),
     }
 
 
 def confirm_trade_direction(decision, confirmation):
-    decision = str(decision).upper()
-    regime = confirmation.get("regime", "UNCONFIRMED")
+    decision = str(decision).strip().upper()
 
-    if not confirmation.get("eligible", False):
-        return False, "Market confirmation is unavailable."
+    if not isinstance(confirmation, dict):
+        return {
+            "approved": False,
+            "reason": "Market confirmation is invalid.",
+        }
 
-    if decision == "LONG" and regime == "BULLISH":
-        return True, "Broader market confirms LONG direction."
+    if not confirmation.get("confirmed"):
+        return {
+            "approved": False,
+            "reason": "Broader market direction is not confirmed.",
+        }
 
-    if decision == "SHORT" and regime == "BEARISH":
-        return True, "Broader market confirms SHORT direction."
+    direction = confirmation.get("direction")
 
-    return False, "Broader market does not confirm this trade direction."
+    if decision == "LONG" and direction == "BULLISH":
+        return {
+            "approved": True,
+            "reason": "SPY and QQQ confirm bullish direction.",
+        }
+
+    if decision == "SHORT" and direction == "BEARISH":
+        return {
+            "approved": True,
+            "reason": "SPY and QQQ confirm bearish direction.",
+        }
+
+    return {
+        "approved": False,
+        "reason": "Trade direction conflicts with broader market confirmation.",
+    }
