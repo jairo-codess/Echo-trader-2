@@ -1,154 +1,200 @@
 
+# Commit message: Validate signals before AI ranking
+
+import math
+
 from src.market_regime import classify_watchlist_regime
+from src.signal_validator import validate_signal
+
+
+def _number(value):
+    if isinstance(value, bool):
+        return None
+
+    try:
+        number = float(value)
+        return number if math.isfinite(number) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def score_opportunity(result, regime):
-    decision = str(result.get("decision", "NO TRADE")).upper()
+    decision = str(result.get("decision", "")).upper()
 
     if decision not in ("LONG", "SHORT"):
         return {
             "qualified": False,
             "score": 0,
-            "reason": "Scanner did not identify a directional setup."
+            "reason": "Scanner did not identify a directional setup.",
         }
 
-    if result.get("feed_used") != "IEX" or result.get("data_status") != "LIVE":
+    if result.get("feed_used") != "IEX":
         return {
             "qualified": False,
             "score": 0,
-            "reason": "Only live IEX data can qualify."
+            "reason": "Signal must use IEX market data.",
         }
 
-    if not result.get("volume_confirmed", False):
+    if result.get("data_status") != "LIVE":
         return {
             "qualified": False,
             "score": 0,
-            "reason": "Volume confirmation failed."
+            "reason": "Market data is not live.",
         }
 
-    try:
-        bullish = int(result.get("bullish_votes", 0))
-        bearish = int(result.get("bearish_votes", 0))
-        volume_ratio = float(result.get("volume_ratio", 0))
-        rsi = float(result.get("rsi", 0))
-        price = float(result.get("price", 0))
-        ema_9 = float(result.get("ema_9", 0))
-        ema_21 = float(result.get("ema_21", 0))
-    except (TypeError, ValueError):
+    if result.get("volume_confirmed") is not True:
         return {
             "qualified": False,
             "score": 0,
-            "reason": "Required indicator values are invalid."
+            "reason": "Volume confirmation failed.",
         }
 
-    if price <= 0 or volume_ratio < 1:
+    votes = result.get(
+        "bullish_votes" if decision == "LONG" else "bearish_votes"
+    )
+
+    if _number(votes) != 3:
         return {
             "qualified": False,
             "score": 0,
-            "reason": "Price or volume data failed validation."
+            "reason": "Three matching indicator votes are required.",
         }
 
-    if decision == "LONG" and bullish != 3:
+    price = _number(result.get("price"))
+    ema_9 = _number(result.get("ema_9"))
+    ema_21 = _number(result.get("ema_21"))
+    rsi = _number(result.get("rsi"))
+    volume_ratio = _number(result.get("volume_ratio"))
+
+    if None in (price, ema_9, ema_21, rsi, volume_ratio):
         return {
             "qualified": False,
             "score": 0,
-            "reason": "Bullish indicator agreement is incomplete."
+            "reason": "One or more indicators are invalid.",
         }
 
-    if decision == "SHORT" and bearish != 3:
+    if price <= 0 or ema_9 <= 0 or ema_21 <= 0:
         return {
             "qualified": False,
             "score": 0,
-            "reason": "Bearish indicator agreement is incomplete."
+            "reason": "Price and EMA values must be positive.",
         }
 
-    score = 40.0
-    reasons = ["All three indicators agree."]
+    if not 0 <= rsi <= 100 or volume_ratio <= 0:
+        return {
+            "qualified": False,
+            "score": 0,
+            "reason": "RSI or volume ratio is outside valid limits.",
+        }
 
-    volume_points = min(25, max(0, (volume_ratio - 1) * 25))
-    score += volume_points
-    reasons.append(f"Relative volume is {volume_ratio:.2f}x average.")
+    if decision == "LONG" and ema_9 <= ema_21:
+        return {
+            "qualified": False,
+            "score": 0,
+            "reason": "LONG requires bullish EMA alignment.",
+        }
 
-    trend_strength = abs(ema_9 - ema_21) / price
-    score += min(15, trend_strength * 1000)
-    reasons.append("EMA trend alignment is present.")
+    if decision == "SHORT" and ema_9 >= ema_21:
+        return {
+            "qualified": False,
+            "score": 0,
+            "reason": "SHORT requires bearish EMA alignment.",
+        }
 
+    score = 40
+
+    # Relative volume: maximum 25 points.
+    score += min(volume_ratio * 10, 25)
+
+    # EMA trend strength: maximum 15 points.
+    ema_strength = abs(ema_9 - ema_21) / price * 100
+    score += min(ema_strength * 10, 15)
+
+    # RSI momentum: maximum 20 points.
     if decision == "LONG":
-        if 52 <= rsi <= 68:
+        if 50 <= rsi <= 65:
             score += 20
-        elif 50 < rsi < 75:
+        elif 45 <= rsi < 50 or 65 < rsi <= 70:
             score += 12
-        else:
-            score += 5
-    else:
-        if 32 <= rsi <= 48:
-            score += 20
-        elif 25 < rsi < 50:
-            score += 12
-        else:
+        elif 40 <= rsi < 45:
             score += 5
 
-    reasons.append(f"RSI is {rsi:.2f}.")
+    elif decision == "SHORT":
+        if 35 <= rsi <= 50:
+            score += 20
+        elif 30 <= rsi < 35 or 50 < rsi <= 55:
+            score += 12
+        elif 55 < rsi <= 60:
+            score += 5
 
+    # Market regime adjustment.
     if decision == "LONG" and regime == "BULLISH":
         score += 10
-        reasons.append("Setup agrees with bullish watchlist breadth.")
     elif decision == "SHORT" and regime == "BEARISH":
         score += 10
-        reasons.append("Setup agrees with bearish watchlist breadth.")
+    elif regime == "MIXED":
+        score -= 5
     elif regime in ("BULLISH", "BEARISH"):
         score -= 10
-        reasons.append("Setup conflicts with watchlist breadth.")
-    else:
-        reasons.append("Watchlist regime is not strongly directional.")
 
-    score = round(max(0, min(100, score)), 1)
-
-    if decision == "SHORT":
-        reasons.append("Short selling remains blocked by current risk controls.")
+    score = max(0, min(round(score), 100))
 
     return {
         "qualified": True,
         "score": score,
-        "reason": " ".join(reasons)
+        "reason": "Signal passed scoring requirements.",
+        "decision": decision,
     }
 
 
 def rank_opportunities(results, market_status=None):
-    regime_data = classify_watchlist_regime(results, market_status)
-    ranked = []
+    results = results or []
 
-    for original in results or []:
-        item = dict(original)
-        evaluation = score_opportunity(item, regime_data["regime"])
-
-        item["opportunity_score"] = evaluation["score"]
-        item["opportunity_qualified"] = evaluation["qualified"]
-        item["opportunity_reason"] = evaluation["reason"]
-
-        ranked.append(item)
-
-    qualified = [
-        item for item in ranked
-        if item["opportunity_qualified"]
-    ]
-
-    qualified.sort(
-        key=lambda item: item["opportunity_score"],
-        reverse=True
+    regime_data = classify_watchlist_regime(
+        results,
+        market_status,
     )
 
-    for index, item in enumerate(qualified, start=1):
-        item["opportunity_rank"] = index
+    regime = regime_data.get("regime", "UNKNOWN")
+
+    ranked = []
+    rejected = []
+
+    for result in results:
+        validation = validate_signal(result, market_status)
+
+        if not validation["valid"]:
+            rejected.append({
+                "symbol": result.get("symbol", "UNKNOWN")
+                if isinstance(result, dict) else "UNKNOWN",
+                "reason": validation["reason"],
+            })
+            continue
+
+        scoring = score_opportunity(result, regime)
+
+        if not scoring["qualified"]:
+            rejected.append({
+                "symbol": result.get("symbol", "UNKNOWN"),
+                "reason": scoring["reason"],
+            })
+            continue
+
+        ranked.append({
+            **result,
+            **scoring,
+            "validation": validation,
+        })
+
+    ranked.sort(
+        key=lambda item: item["score"],
+        reverse=True,
+    )
 
     return {
-        "regime": regime_data,
-        "ranked_opportunities": qualified,
-        "all_results": ranked,
-        "qualified_count": len(qualified),
-        "status": (
-            "QUALIFIED OPPORTUNITIES FOUND"
-            if qualified
-            else "NO QUALIFIED OPPORTUNITIES"
-        )
+        "regime": regime,
+        "ranked": ranked,
+        "qualified_count": len(ranked),
+        "rejected": rejected,
+        "all_results": results,
     }
