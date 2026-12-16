@@ -205,3 +205,43 @@ def get_recent_events(limit=20):
         ).fetchall()
 
     return [dict(row) for row in rows]
+
+def get_recent_risk_events(limit=30):
+    limit = max(1, min(int(limit), 200))
+
+    with get_connection() as db:
+        rows = db.execute(
+            """
+            SELECT id, timestamp, level, event_type, message, equity
+            FROM risk_events
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (limit,)
+        ).fetchall()
+
+    return [dict(row) for row in rows]
+
+
+def get_risk_event_count():
+    with get_connection() as db:
+        row = db.execute(
+            "SELECT COUNT(*) AS total FROM risk_events"
+        ).fetchone()
+
+    return int(row["total"]) if row else 0
+
+
+def clear_old_risk_events(days=90):
+    days = max(1, min(int(days), 3650))
+
+    with get_connection() as db:
+        cursor = db.execute(
+            """
+            DELETE FROM risk_events
+            WHERE timestamp < datetime('now', ?)
+            """,
+            (f"-{days} days",)
+        )
+
+    return cursor.rowcount
