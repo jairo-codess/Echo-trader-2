@@ -89,42 +89,77 @@ st.divider()
 st.subheader("ECHO Market Intelligence")
 
 st.caption(
-    "One-minute candles | EMA 9/21 | RSI | MACD | Volume | IEX feed"
+    "One-minute candles | EMA 9/21 | RSI | MACD | "
+    "Volume strength | Alpaca IEX feed"
 )
 
-if st.button("RUN MARKET SCAN", type="primary"):
+st.caption(
+    "LIVE means a recent IEX candle, not a guarantee "
+    "of a complete market-wide quote."
+)
+
+if st.button("RUN / REFRESH MARKET SCAN", type="primary"):
     if market["session"] == "UNKNOWN":
         st.error("Market status unavailable. Scan blocked.")
     else:
-        with st.spinner("Analyzing market data..."):
-            results = scan_watchlist()
+        with st.spinner("Checking stock data and analyzing indicators..."):
+            results = scan_watchlist(market)
             st.session_state["scan_results"] = results
+            st.session_state["scan_timestamp"] = datetime.now().strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
 
 results = st.session_state.get("scan_results", [])
 
 if results:
     st.subheader("Market Scanner")
 
+    scan_time = st.session_state.get("scan_timestamp")
+
+    if scan_time:
+        st.caption(f"Last scan: {scan_time}")
+
     for result in results:
         symbol = result["symbol"]
+        decision = result["decision"]
+        data_status = result.get("data_status", "UNKNOWN")
 
-        if result["decision"] == "UNAVAILABLE":
-            st.warning(
-                f"{symbol}: Data unavailable — "
-                f"{result.get('error', 'Unknown error')}"
-            )
+        if decision == "UNAVAILABLE":
+            with st.expander(f"{symbol} — DATA UNAVAILABLE"):
+                st.error(result.get("error", "Unknown data error"))
             continue
 
         with st.expander(
-            f"{symbol} — {result['decision']} "
-            f"({result['confidence']}% indicator agreement)",
+            f"{symbol} — {decision} | {data_status} | "
+            f"{result['confidence']}% indicator agreement",
             expanded=True
         ):
+            if data_status == "LIVE":
+                st.success("LIVE IEX CANDLE")
+
+            elif data_status == "DELAYED":
+                st.warning("DELAYED DATA — No trade signal")
+
+            elif data_status == "STALE":
+                st.error("STALE DATA — No trade signal")
+
+            elif data_status == "PRE-MARKET DATA":
+                st.info("PRE-MARKET DATA — Analysis only")
+
+            elif data_status == "AFTER-HOURS DATA":
+                st.info("AFTER-HOURS DATA — Analysis only")
+
+            elif data_status == "LAST SESSION":
+                st.info("LAST SESSION DATA — Not a live quote")
+
+            else:
+                st.warning(f"Data status: {data_status}")
+
             a, b, c = st.columns(3)
 
             a.metric("Last Price", f"${result['price']:,.2f}")
             b.metric("RSI", f"{result['rsi']:.2f}")
-            c.metric("Volume", f"{result['volume']:,}")
+            c.metric("Candle Age", result["candle_age"])
 
             st.write(
                 f"EMA 9: ${result['ema_9']:.2f} | "
@@ -132,6 +167,18 @@ if results:
             )
 
             st.write(f"MACD: {result['macd']:.4f}")
+
+            v1, v2 = st.columns(2)
+
+            v1.metric(
+                "Latest Volume",
+                f"{result['volume']:,}"
+            )
+
+            v2.metric(
+                "Volume vs Average",
+                f"{result['volume_ratio']:.2f}x"
+            )
 
             st.write(
                 "Volume confirmation: "
@@ -141,9 +188,15 @@ if results:
             st.caption(f"Last candle: {result['timestamp']}")
 
             st.caption(
-                "Confidence means indicator agreement, "
-                "not probability of a profitable trade."
+                "Confidence measures indicator agreement, "
+                "not probability of profit."
             )
+
+            if market["session"] != "REGULAR":
+                st.caption(
+                    "Directional trading signals are disabled "
+                    "outside the regular session."
+                )
 
 else:
     st.info("Run the market scan to generate the first analysis.")
@@ -187,6 +240,7 @@ if account and results:
     candidates = [
         item for item in results
         if item["decision"] in ("LONG", "SHORT")
+        and item.get("data_status") == "LIVE"
     ]
 
     if candidates:
@@ -198,10 +252,15 @@ if account and results:
                 entry_price=candidate["price"]
             )
 
-            st.write(f"**{candidate['symbol']} — {candidate['decision']}**")
+            st.write(
+                f"**{candidate['symbol']} — "
+                f"{candidate['decision']}**"
+            )
 
             if sizing["approved"]:
-                st.write(f"Estimated quantity: {sizing['quantity']} shares")
+                st.write(
+                    f"Estimated quantity: {sizing['quantity']} shares"
+                )
                 st.write(
                     f"Estimated position value: "
                     f"${sizing['position_value']:,.2f}"
@@ -210,7 +269,9 @@ if account and results:
                     f"Estimated risk at stop: "
                     f"${sizing['risk_amount']:,.2f}"
                 )
-                st.write(f"Illustrative stop: ${sizing['stop_price']:.2f}")
+                st.write(
+                    f"Illustrative stop: ${sizing['stop_price']:.2f}"
+                )
                 st.write(
                     f"Illustrative take profit: "
                     f"${sizing['take_profit_price']:.2f}"
