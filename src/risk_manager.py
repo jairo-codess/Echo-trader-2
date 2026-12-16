@@ -1,46 +1,93 @@
 
-MAX_RISK_PER_TRADE = 0.01
-MAX_DAILY_LOSS = 0.03
-MAX_ACCOUNT_DRAWDOWN = 0.10
-MIN_CONFIDENCE = 75
+MAX_RISK_PER_TRADE = 0.005
+MAX_POSITION_FRACTION = 0.10
+MAX_DAILY_LOSS = 0.02
+MAX_DRAWDOWN = 0.10
 
-def evaluate_trade(
-    confidence,
-    account_equity,
-    daily_loss,
-    drawdown,
+DEFAULT_STOP_PERCENT = 0.01
+DEFAULT_TAKE_PROFIT_PERCENT = 0.02
+
+
+def calculate_position_size(
+    equity,
     entry_price,
-    stop_price
+    stop_percent=DEFAULT_STOP_PERCENT,
+    risk_percent=MAX_RISK_PER_TRADE,
+    max_position_fraction=MAX_POSITION_FRACTION
 ):
-    if confidence < MIN_CONFIDENCE:
-        return {"approved": False, "reason": "Confidence too low"}
+    if equity <= 0 or entry_price <= 0:
+        return {
+            "approved": False,
+            "reason": "Invalid account equity or entry price.",
+            "quantity": 0,
+            "risk_amount": 0,
+            "position_value": 0,
+            "stop_price": 0,
+            "take_profit_price": 0,
+        }
 
-    if account_equity <= 0:
-        return {"approved": False, "reason": "Invalid account equity"}
+    if stop_percent <= 0 or risk_percent <= 0:
+        return {
+            "approved": False,
+            "reason": "Risk percentages must be positive.",
+            "quantity": 0,
+            "risk_amount": 0,
+            "position_value": 0,
+            "stop_price": 0,
+            "take_profit_price": 0,
+        }
 
-    if daily_loss >= MAX_DAILY_LOSS:
-        return {"approved": False, "reason": "Daily loss limit reached"}
+    risk_amount = equity * risk_percent
+    max_position_value = equity * max_position_fraction
 
-    if drawdown >= MAX_ACCOUNT_DRAWDOWN:
-        return {"approved": False, "reason": "Maximum drawdown reached"}
+    stop_distance = entry_price * stop_percent
 
-    if entry_price <= 0 or stop_price <= 0:
-        return {"approved": False, "reason": "Invalid prices"}
+    risk_based_quantity = int(risk_amount / stop_distance)
+    position_limited_quantity = int(
+        max_position_value / entry_price
+    )
 
-    risk_per_share = abs(entry_price - stop_price)
+    quantity = min(
+        risk_based_quantity,
+        position_limited_quantity
+    )
 
-    if risk_per_share <= 0:
-        return {"approved": False, "reason": "Invalid stop distance"}
+    position_value = quantity * entry_price
+    estimated_risk = quantity * stop_distance
 
-    max_loss = account_equity * MAX_RISK_PER_TRADE
-    shares = int(max_loss / risk_per_share)
+    stop_price = entry_price * (1 - stop_percent)
+    take_profit_price = (
+        entry_price * (1 + DEFAULT_TAKE_PROFIT_PERCENT)
+    )
 
-    if shares < 1:
-        return {"approved": False, "reason": "Position too small"}
+    if quantity < 1:
+        return {
+            "approved": False,
+            "reason": "Account size is too small for this risk setup.",
+            "quantity": 0,
+            "risk_amount": risk_amount,
+            "position_value": 0,
+            "stop_price": stop_price,
+            "take_profit_price": take_profit_price,
+        }
 
     return {
         "approved": True,
-        "reason": "Passed initial risk checks",
-        "shares": shares,
-        "maximum_planned_loss": shares * risk_per_share
+        "reason": "Position sizing calculation passed.",
+        "quantity": quantity,
+        "risk_amount": estimated_risk,
+        "position_value": position_value,
+        "stop_price": stop_price,
+        "take_profit_price": take_profit_price,
+    }
+
+
+def get_risk_settings():
+    return {
+        "max_risk_per_trade": MAX_RISK_PER_TRADE,
+        "max_position_fraction": MAX_POSITION_FRACTION,
+        "max_daily_loss": MAX_DAILY_LOSS,
+        "max_drawdown": MAX_DRAWDOWN,
+        "stop_percent": DEFAULT_STOP_PERCENT,
+        "take_profit_percent": DEFAULT_TAKE_PROFIT_PERCENT,
     }
