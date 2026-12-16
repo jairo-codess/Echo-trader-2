@@ -35,7 +35,6 @@ def get_stock_data(symbol):
         start=start_time,
         end=end_time,
         limit=500,
-        sort=Sort.DESC,
         feed=DataFeed.IEX
     )
 
