@@ -1,33 +1,42 @@
 
-from src.config import MODE, credentials_configured
-from src.alpaca_client import get_account
-from src.database import initialize_database
+from src.config import MODE, PAPER_MODE, credentials_configured
+from src.alpaca_client import get_account_overview
+from src.database import initialize_database, get_risk_state
 
 
 def run_system_check():
     results = {}
 
     results["Trading Mode"] = (
-        "PAPER MODE" if MODE == "paper" else "BLOCKED"
+        "PAPER MODE" if PAPER_MODE and MODE == "paper" else "BLOCKED"
     )
 
     results["Alpaca Credentials"] = (
-        "Configured" if credentials_configured()
-        else "Missing"
+        "Configured" if credentials_configured() else "Missing"
     )
 
     try:
         initialize_database()
         results["Database"] = "Ready"
-    except Exception:
-        results["Database"] = "Error"
+    except Exception as error:
+        results["Database"] = f"Error: {error}"
 
     try:
-        account = get_account()
-        results["Alpaca Connection"] = (
-            "Connected" if account else "Unavailable"
+        account = get_account_overview()
+
+        results["Alpaca Connection"] = "Connected"
+        results["Account Status"] = account["status"]
+        results["Open Positions"] = str(len(account["positions"]))
+
+        state = get_risk_state()
+        results["Risk Baseline"] = (
+            "Initialized" if state else "Not initialized"
         )
-    except Exception:
-        results["Alpaca Connection"] = "Unavailable"
+
+    except Exception as error:
+        results["Alpaca Connection"] = f"Unavailable: {error}"
+
+    results["Order Execution"] = "DISABLED"
+    results["Live Trading"] = "LOCKED"
 
     return results
