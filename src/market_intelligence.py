@@ -5,7 +5,7 @@ import pandas as pd
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
-ffrom alpaca.data.enums import DataFeed
+from alpaca.data.enums import DataFeed
 
 from src.config import ALPACA_API_KEY, ALPACA_SECRET_KEY
 
