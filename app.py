@@ -3,7 +3,14 @@ import streamlit as st
 from datetime import datetime
 
 from src.system_check import run_system_check
+from src.alpaca_client import get_account
 from src.market_intelligence import scan_watchlist
+from src.market_status import get_market_status
+from src.risk_manager import (
+    calculate_position_size,
+    get_risk_settings
+)
+
 
 st.set_page_config(
     page_title="ECHO 2.0",
@@ -15,6 +22,8 @@ st.title("ECHO 2.0")
 st.caption("AI-Powered Automated Stock Trading System")
 
 st.warning("PAPER TRADING ONLY — Live trading is locked.")
+
+# SYSTEM STATUS
 
 st.subheader("System Status")
 
@@ -31,6 +40,23 @@ for name, status in checks.items():
 
 st.divider()
 
+# MARKET STATUS
+
+st.subheader("Market Session")
+
+market = get_market_status()
+
+st.metric("Current Session", market["session"])
+st.write(market["message"])
+st.caption(f"Market clock checked: {market['timestamp']}")
+
+if market["session"] == "UNKNOWN":
+    st.error("Market status is unknown. New analysis is blocked.")
+
+st.divider()
+
+# ACCOUNT OVERVIEW
+
 st.subheader("Account Overview")
 
 col1, col2, col3, col4 = st.columns(4)
@@ -38,15 +64,18 @@ col1, col2, col3, col4 = st.columns(4)
 account = None
 
 try:
-    from src.alpaca_client import get_account
     account = get_account()
 except Exception:
     pass
 
 if account:
-    col1.metric("Account Equity", f"${float(account.equity):,.2f}")
-    col2.metric("Buying Power", f"${float(account.buying_power):,.2f}")
+    equity = float(account.equity)
+    buying_power = float(account.buying_power)
+
+    col1.metric("Account Equity", f"${equity:,.2f}")
+    col2.metric("Buying Power", f"${buying_power:,.2f}")
 else:
+    equity = 0
     col1.metric("Account Equity", "Unavailable")
     col2.metric("Buying Power", "Unavailable")
 
@@ -55,6 +84,8 @@ col4.metric("AI Confidence", "Analysis only")
 
 st.divider()
 
+# MARKET INTELLIGENCE
+
 st.subheader("ECHO Market Intelligence")
 
 st.caption(
@@ -62,9 +93,12 @@ st.caption(
 )
 
 if st.button("RUN MARKET SCAN", type="primary"):
-    with st.spinner("Analyzing market data..."):
-        results = scan_watchlist()
-        st.session_state["scan_results"] = results
+    if market["session"] == "UNKNOWN":
+        st.error("Market status unavailable. Scan blocked.")
+    else:
+        with st.spinner("Analyzing market data..."):
+            results = scan_watchlist()
+            st.session_state["scan_results"] = results
 
 results = st.session_state.get("scan_results", [])
 
@@ -76,7 +110,8 @@ if results:
 
         if result["decision"] == "UNAVAILABLE":
             st.warning(
-                f"{symbol}: Data unavailable — {result.get('error', 'Unknown error')}"
+                f"{symbol}: Data unavailable — "
+                f"{result.get('error', 'Unknown error')}"
             )
             continue
 
@@ -105,16 +140,99 @@ if results:
 
             st.caption(f"Last candle: {result['timestamp']}")
 
+            st.caption(
+                "Confidence means indicator agreement, "
+                "not probability of a profitable trade."
+            )
+
 else:
     st.info("Run the market scan to generate the first analysis.")
 
 st.divider()
 
+# RISK MANAGEMENT
+
 st.subheader("Risk Management")
 
-st.write("Risk manager: Foundation installed")
-st.write("Position sizing: Not active")
-st.write("Daily loss limit: Not configured")
+settings = get_risk_settings()
+
+r1, r2, r3, r4 = st.columns(4)
+
+r1.metric(
+    "Risk Per Trade",
+    f"{settings['max_risk_per_trade'] * 100:.2f}%"
+)
+
+r2.metric(
+    "Max Position",
+    f"{settings['max_position_fraction'] * 100:.0f}%"
+)
+
+r3.metric(
+    "Daily Loss Threshold",
+    f"{settings['max_daily_loss'] * 100:.0f}%"
+)
+
+r4.metric(
+    "Max Drawdown Threshold",
+    f"{settings['max_drawdown'] * 100:.0f}%"
+)
+
+st.caption(
+    "These are configured limits. Daily loss and drawdown "
+    "are not yet tracked or enforced against actual account history."
+)
+
+if account and results:
+    candidates = [
+        item for item in results
+        if item["decision"] in ("LONG", "SHORT")
+    ]
+
+    if candidates:
+        st.subheader("Position Sizing Preview")
+
+        for candidate in candidates:
+            sizing = calculate_position_size(
+                equity=equity,
+                entry_price=candidate["price"]
+            )
+
+            st.write(f"**{candidate['symbol']} — {candidate['decision']}**")
+
+            if sizing["approved"]:
+                st.write(f"Estimated quantity: {sizing['quantity']} shares")
+                st.write(
+                    f"Estimated position value: "
+                    f"${sizing['position_value']:,.2f}"
+                )
+                st.write(
+                    f"Estimated risk at stop: "
+                    f"${sizing['risk_amount']:,.2f}"
+                )
+                st.write(f"Illustrative stop: ${sizing['stop_price']:.2f}")
+                st.write(
+                    f"Illustrative take profit: "
+                    f"${sizing['take_profit_price']:.2f}"
+                )
+            else:
+                st.warning(sizing["reason"])
+
+            st.caption(
+                "Preview only. No order has been submitted. "
+                "Short positions require separate borrow and margin checks."
+            )
+
+st.divider()
+
+# EXECUTION SAFETY
+
+st.subheader("Execution Safety")
+
+st.success("Trading mode: PAPER")
+st.write("Position sizing: Calculation preview only")
+st.write("Daily loss enforcement: Not active")
+st.write("Drawdown enforcement: Not active")
 st.write("Order execution: DISABLED")
 st.write("Live trading: LOCKED")
 
