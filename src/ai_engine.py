@@ -1,10 +1,14 @@
 
-# Commit message: Validate signals before AI ranking
+# Commit message: Integrate market confirmation into AI ranking
 
 import math
 
 from src.market_regime import classify_watchlist_regime
 from src.signal_validator import validate_signal
+from src.market_confirmation import (
+    analyze_market_confirmation,
+    confirm_trade_direction,
+)
 
 
 def _number(value):
@@ -26,27 +30,6 @@ def score_opportunity(result, regime):
             "qualified": False,
             "score": 0,
             "reason": "Scanner did not identify a directional setup.",
-        }
-
-    if result.get("feed_used") != "IEX":
-        return {
-            "qualified": False,
-            "score": 0,
-            "reason": "Signal must use IEX market data.",
-        }
-
-    if result.get("data_status") != "LIVE":
-        return {
-            "qualified": False,
-            "score": 0,
-            "reason": "Market data is not live.",
-        }
-
-    if result.get("volume_confirmed") is not True:
-        return {
-            "qualified": False,
-            "score": 0,
-            "reason": "Volume confirmation failed.",
         }
 
     votes = result.get(
@@ -84,7 +67,7 @@ def score_opportunity(result, regime):
         return {
             "qualified": False,
             "score": 0,
-            "reason": "RSI or volume ratio is outside valid limits.",
+            "reason": "Invalid RSI or volume ratio.",
         }
 
     if decision == "LONG" and ema_9 <= ema_21:
@@ -119,7 +102,7 @@ def score_opportunity(result, regime):
         elif 40 <= rsi < 45:
             score += 5
 
-    elif decision == "SHORT":
+    else:
         if 35 <= rsi <= 50:
             score += 20
         elif 30 <= rsi < 35 or 50 < rsi <= 55:
@@ -142,13 +125,19 @@ def score_opportunity(result, regime):
     return {
         "qualified": True,
         "score": score,
-        "reason": "Signal passed scoring requirements.",
+        "reason": "Passed opportunity scoring.",
         "decision": decision,
     }
 
 
 def rank_opportunities(results, market_status=None):
-    results = results or []
+    if not isinstance(results, (list, tuple)):
+        results = []
+
+    results = list(results)
+    market_status = (
+        market_status if isinstance(market_status, dict) else {}
+    )
 
     regime_data = classify_watchlist_regime(
         results,
@@ -157,17 +146,51 @@ def rank_opportunities(results, market_status=None):
 
     regime = regime_data.get("regime", "UNKNOWN")
 
+    # Check the broader market once per ranking cycle.
+    confirmation = analyze_market_confirmation(market_status)
+
     ranked = []
     rejected = []
 
     for result in results:
+        if not isinstance(result, dict):
+            rejected.append({
+                "symbol": "UNKNOWN",
+                "reason": "Invalid scanner result.",
+            })
+            continue
+
+        symbol = result.get("symbol", "UNKNOWN")
+
+        # Validate the individual signal first.
         validation = validate_signal(result, market_status)
 
         if not validation["valid"]:
             rejected.append({
-                "symbol": result.get("symbol", "UNKNOWN")
-                if isinstance(result, dict) else "UNKNOWN",
+                "symbol": symbol,
                 "reason": validation["reason"],
+            })
+            continue
+
+        decision = str(result.get("decision", "")).upper()
+
+        if decision == "NO TRADE":
+            rejected.append({
+                "symbol": symbol,
+                "reason": "Scanner identified no trade.",
+            })
+            continue
+
+        # Require SPY and QQQ to confirm direction.
+        direction_check = confirm_trade_direction(
+            decision,
+            confirmation,
+        )
+
+        if not direction_check["approved"]:
+            rejected.append({
+                "symbol": symbol,
+                "reason": direction_check["reason"],
             })
             continue
 
@@ -175,7 +198,7 @@ def rank_opportunities(results, market_status=None):
 
         if not scoring["qualified"]:
             rejected.append({
-                "symbol": result.get("symbol", "UNKNOWN"),
+                "symbol": symbol,
                 "reason": scoring["reason"],
             })
             continue
@@ -184,6 +207,7 @@ def rank_opportunities(results, market_status=None):
             **result,
             **scoring,
             "validation": validation,
+            "market_confirmation": direction_check,
         })
 
     ranked.sort(
@@ -193,8 +217,12 @@ def rank_opportunities(results, market_status=None):
 
     return {
         "regime": regime,
+        "market_confirmation": confirmation,
         "ranked": ranked,
         "qualified_count": len(ranked),
         "rejected": rejected,
         "all_results": results,
+        "status": (
+            "READY" if ranked else "NO QUALIFIED OPPORTUNITIES"
+        ),
     }
