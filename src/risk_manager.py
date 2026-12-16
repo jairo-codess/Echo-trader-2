@@ -1,4 +1,8 @@
 
+# Commit message: Strengthen account and trade risk management
+
+import math
+
 from src.database import (
     initialize_database,
     record_account_snapshot,
@@ -6,13 +10,53 @@ from src.database import (
     log_risk_event,
 )
 
+
+# Account risk limits
 MAX_RISK_PER_TRADE = 0.005
 MAX_POSITION_FRACTION = 0.10
 MAX_DAILY_LOSS = 0.02
 MAX_DRAWDOWN = 0.10
 
+MAX_OPEN_POSITIONS = 5
+MAX_GROSS_EXPOSURE = 0.50
+
 DEFAULT_STOP_PERCENT = 0.01
 DEFAULT_TAKE_PROFIT_PERCENT = 0.02
+
+
+def _number(value):
+    if isinstance(value, bool):
+        return None
+
+    try:
+        result = float(value)
+
+        if not math.isfinite(result):
+            return None
+
+        return result
+
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _get_value(position, key, default=None):
+    if isinstance(position, dict):
+        return position.get(key, default)
+
+    return getattr(position, key, default)
+
+
+def _rejected(reason):
+    return {
+        "approved": False,
+        "reason": reason,
+        "quantity": 0,
+        "risk_amount": 0,
+        "position_value": 0,
+        "stop_price": 0,
+        "take_profit_price": 0,
+    }
 
 
 def calculate_position_size(
@@ -25,74 +69,127 @@ def calculate_position_size(
 ):
     side = str(side).upper()
 
-    def rejected(reason):
-        return {
-            "approved": False,
-            "reason": reason,
-            "quantity": 0,
-            "risk_amount": 0,
-            "position_value": 0,
-            "stop_price": 0,
-            "take_profit_price": 0,
-        }
-
     if side not in ("LONG", "SHORT"):
-        return rejected("Side must be LONG or SHORT.")
+        return _rejected("Side must be LONG or SHORT.")
+
+    equity = _number(equity)
+    entry_price = _number(entry_price)
+    stop_percent = _number(stop_percent)
+    risk_percent = _number(risk_percent)
+    max_position_fraction = _number(max_position_fraction)
+
+    if None in (
+        equity,
+        entry_price,
+        stop_percent,
+        risk_percent,
+        max_position_fraction,
+    ):
+        return _rejected("One or more sizing inputs are invalid.")
 
     if equity <= 0 or entry_price <= 0:
-        return rejected("Invalid equity or entry price.")
+        return _rejected("Equity and entry price must be positive.")
 
     if not 0 < stop_percent < 1:
-        return rejected("Stop percentage must be between 0 and 100%.")
+        return _rejected("Stop percentage must be between 0 and 100%.")
 
     if not 0 < risk_percent <= MAX_RISK_PER_TRADE:
-        return rejected("Risk exceeds the configured per-trade limit.")
+        return _rejected("Risk exceeds the configured per-trade limit.")
 
     if not 0 < max_position_fraction <= MAX_POSITION_FRACTION:
-        return rejected("Position size exceeds the configured limit.")
+        return _rejected("Position size exceeds the configured limit.")
 
     risk_amount = equity * risk_percent
     max_position_value = equity * max_position_fraction
     stop_distance = entry_price * stop_percent
 
-    risk_quantity = int(risk_amount / stop_distance)
-    position_quantity = int(max_position_value / entry_price)
+    if stop_distance <= 0:
+        return _rejected("Stop distance is invalid.")
+
+    risk_quantity = math.floor(risk_amount / stop_distance)
+    position_quantity = math.floor(
+        max_position_value / entry_price
+    )
+
     quantity = min(risk_quantity, position_quantity)
+
+    if quantity < 1:
+        return _rejected(
+            "Account size is too small for this risk setup."
+        )
 
     position_value = quantity * entry_price
     estimated_risk = quantity * stop_distance
 
     if side == "LONG":
         stop_price = entry_price * (1 - stop_percent)
-        target_price = entry_price * (1 + DEFAULT_TAKE_PROFIT_PERCENT)
+        target_price = entry_price * (
+            1 + DEFAULT_TAKE_PROFIT_PERCENT
+        )
     else:
         stop_price = entry_price * (1 + stop_percent)
-        target_price = entry_price * (1 - DEFAULT_TAKE_PROFIT_PERCENT)
-
-    if quantity < 1:
-        return rejected("Account size is too small for this risk setup.")
+        target_price = entry_price * (
+            1 - DEFAULT_TAKE_PROFIT_PERCENT
+        )
 
     return {
         "approved": True,
         "reason": "Position sizing calculation passed.",
         "quantity": quantity,
-        "risk_amount": estimated_risk,
-        "position_value": position_value,
-        "stop_price": stop_price,
-        "take_profit_price": target_price,
+        "risk_amount": round(estimated_risk, 2),
+        "position_value": round(position_value, 2),
+        "stop_price": round(stop_price, 4),
+        "take_profit_price": round(target_price, 4),
     }
 
 
 def update_account_risk_state(equity, buying_power):
-    initialize_database()
-    record_account_snapshot(equity, buying_power)
-    return get_risk_status(equity)
+    equity = _number(equity)
+    buying_power = _number(buying_power)
+
+    if equity is None or equity <= 0:
+        return {
+            "approved": False,
+            "reason": "Cannot record an invalid account equity value.",
+        }
+
+    if buying_power is None or buying_power < 0:
+        return {
+            "approved": False,
+            "reason": "Cannot record invalid buying power.",
+        }
+
+    try:
+        initialize_database()
+
+        record_account_snapshot(
+            equity,
+            buying_power,
+        )
+
+        return get_risk_status(equity)
+
+    except Exception as error:
+        return {
+            "approved": False,
+            "reason": f"Risk snapshot update failed: {error}",
+        }
 
 
 def get_risk_status(equity=None):
-    state = get_risk_state()
+    try:
+        state = get_risk_state()
+    except Exception as error:
+        return {
+            "approved": False,
+            "reason": f"Unable to retrieve risk baseline: {error}",
+            "daily_loss_percent": None,
+            "drawdown_percent": None,
+            "daily_locked": True,
+            "drawdown_locked": True,
+        }
 
-    if state is None:
+    if not isinstance(state, dict):
         return {
             "approved": False,
             "reason": "No reliable account baseline exists.",
@@ -102,20 +199,32 @@ def get_risk_status(equity=None):
             "drawdown_locked": True,
         }
 
+    equity = _number(equity)
+
     if equity is None or equity <= 0:
         return {
             "approved": False,
-            "reason": "Account equity is unavailable.",
+            "reason": "Account equity is unavailable or invalid.",
             "daily_loss_percent": None,
             "drawdown_percent": None,
             "daily_locked": True,
             "drawdown_locked": True,
         }
 
-    daily_start = float(state["daily_start_equity"])
-    high_water = float(state["high_water_mark"])
+    daily_start = _number(
+        state.get("daily_start_equity")
+    )
 
-    if daily_start <= 0 or high_water <= 0:
+    high_water = _number(
+        state.get("high_water_mark")
+    )
+
+    if (
+        daily_start is None
+        or high_water is None
+        or daily_start <= 0
+        or high_water <= 0
+    ):
         return {
             "approved": False,
             "reason": "Invalid persisted risk baseline.",
@@ -125,8 +234,15 @@ def get_risk_status(equity=None):
             "drawdown_locked": True,
         }
 
-    daily_loss = max(0, (daily_start - equity) / daily_start)
-    drawdown = max(0, (high_water - equity) / high_water)
+    daily_loss = max(
+        0,
+        (daily_start - equity) / daily_start,
+    )
+
+    drawdown = max(
+        0,
+        (high_water - equity) / high_water,
+    )
 
     daily_locked = daily_loss >= MAX_DAILY_LOSS
     drawdown_locked = drawdown >= MAX_DRAWDOWN
@@ -141,7 +257,11 @@ def get_risk_status(equity=None):
 
     return {
         "approved": not reasons,
-        "reason": " ".join(reasons) if reasons else "Risk limits passed.",
+        "reason": (
+            " ".join(reasons)
+            if reasons
+            else "Risk limits passed."
+        ),
         "daily_loss_percent": daily_loss,
         "drawdown_percent": drawdown,
         "daily_locked": daily_locked,
@@ -163,46 +283,72 @@ def evaluate_trade(
 ):
     positions = positions or []
 
-    def blocked(reason):
-        return {
-            "approved": False,
-            "reason": reason,
-            "quantity": 0,
-            "risk_amount": 0,
-            "position_value": 0,
-            "stop_price": 0,
-            "take_profit_price": 0,
-        }
+    if not isinstance(positions, (list, tuple)):
+        return _rejected("Invalid open positions collection.")
+
+    equity = _number(equity)
+    buying_power = _number(buying_power)
+    entry_price = _number(entry_price)
 
     if not data_is_valid:
-        return blocked("Market data is not eligible for a trade.")
+        return _rejected(
+            "Market data is not eligible for a trade."
+        )
 
     if not market_is_open:
-        return blocked("Regular market session is not active.")
+        return _rejected(
+            "Regular market session is not active."
+        )
 
-    if equity <= 0 or buying_power < 0:
-        return blocked("Account equity or buying power is invalid.")
+    if equity is None or equity <= 0:
+        return _rejected("Account equity is invalid.")
+
+    if buying_power is None or buying_power < 0:
+        return _rejected("Buying power is invalid.")
+
+    if entry_price is None or entry_price <= 0:
+        return _rejected("Entry price is invalid.")
+
+    if len(positions) >= MAX_OPEN_POSITIONS:
+        return _rejected(
+            "Maximum open-position limit reached."
+        )
 
     status = get_risk_status(equity)
 
     if not status["approved"]:
-        return blocked(status["reason"])
+        return _rejected(status["reason"])
 
     side = str(side).upper()
+
     if side == "SHORT":
-        return blocked(
-            "Short selling is not approved by this preview. "
-            "Borrow availability and margin eligibility are not verified."
+        return _rejected(
+            "Short selling is not approved. Borrow availability, "
+            "margin eligibility, and short-order protections "
+            "are not verified."
         )
 
     if side != "LONG":
-        return blocked("Only LONG setups are currently eligible.")
+        return _rejected(
+            "Only LONG setups are currently eligible."
+        )
 
-    if symbol and any(
-        str(getattr(position, "symbol", "")).upper() == symbol.upper()
-        for position in positions
-    ):
-        return blocked("An existing position already uses this symbol.")
+    normalized_symbol = (
+        str(symbol).strip().upper()
+        if symbol is not None
+        else None
+    )
+
+    if normalized_symbol:
+        for position in positions:
+            existing_symbol = str(
+                _get_value(position, "symbol", "")
+            ).strip().upper()
+
+            if existing_symbol == normalized_symbol:
+                return _rejected(
+                    "An existing position already uses this symbol."
+                )
 
     sizing = calculate_position_size(
         equity=equity,
@@ -214,17 +360,44 @@ def evaluate_trade(
         return sizing
 
     if sizing["position_value"] > buying_power:
-        return blocked("Insufficient buying power for this position.")
+        return _rejected(
+            "Insufficient buying power for this position."
+        )
 
-    gross_exposure = sum(
-        abs(float(getattr(position, "market_value", 0) or 0))
-        for position in positions
+    gross_exposure = 0.0
+
+    for position in positions:
+        market_value = _number(
+            _get_value(position, "market_value")
+        )
+
+        if market_value is None:
+            return _rejected(
+                "Existing position exposure is unknown."
+            )
+
+        gross_exposure += abs(market_value)
+
+    proposed_exposure = (
+        gross_exposure + sizing["position_value"]
     )
 
-    if gross_exposure + sizing["position_value"] > equity:
-        return blocked("Total account exposure limit would be exceeded.")
+    exposure_ratio = proposed_exposure / equity
 
-    return sizing
+    if exposure_ratio > MAX_GROSS_EXPOSURE:
+        return _rejected(
+            "Proposed trade would exceed the 50% "
+            "gross exposure limit."
+        )
+
+    return {
+        **sizing,
+        "reason": "Trade passed account risk preview.",
+        "gross_exposure": round(gross_exposure, 2),
+        "proposed_exposure": round(proposed_exposure, 2),
+        "exposure_ratio": round(exposure_ratio, 6),
+        "max_gross_exposure": MAX_GROSS_EXPOSURE,
+    }
 
 
 def get_risk_settings():
@@ -233,6 +406,8 @@ def get_risk_settings():
         "max_position_fraction": MAX_POSITION_FRACTION,
         "max_daily_loss": MAX_DAILY_LOSS,
         "max_drawdown": MAX_DRAWDOWN,
+        "max_open_positions": MAX_OPEN_POSITIONS,
+        "max_gross_exposure": MAX_GROSS_EXPOSURE,
         "stop_percent": DEFAULT_STOP_PERCENT,
         "take_profit_percent": DEFAULT_TAKE_PROFIT_PERCENT,
     }
