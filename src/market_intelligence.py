@@ -7,102 +7,100 @@ import pandas as pd
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
-from alpaca.data.enums import DataFeed
-from alpaca.common.enums import Sort
+from alpaca.data.enums import DataFeed, Sort
 
 from src.config import ALPACA_API_KEY, ALPACA_SECRET_KEY
 from src.market_status import get_market_status
 
 
-WATCHLIST = ["NVDA", "TSLA", "AMD", "MU", "ORCL", "INTC"]
+WATCHLIST = [
+    "NVDA",
+    "TSLA",
+    "AMD",
+    "MU",
+    "ORCL",
+    "INTC",
+]
 
 EASTERN = ZoneInfo("America/New_York")
 
 
-def get_market_client():
-    if not ALPACA_API_KEY or not ALPACA_SECRET_KEY:
-        raise ValueError("Alpaca credentials are missing.")
-
-    return StockHistoricalDataClient(
-        ALPACA_API_KEY,
-        ALPACA_SECRET_KEY
-    )
-
-
-def format_age(age):
-    seconds = max(0, int(age.total_seconds()))
-
+def format_age(seconds):
     if seconds < 60:
-        return f"{seconds} sec"
+        return f"{int(seconds)} seconds"
 
     if seconds < 3600:
-        return f"{seconds // 60} min"
+        return f"{int(seconds / 60)} minutes"
 
-    hours = seconds // 3600
-    minutes = (seconds % 3600) // 60
+    if seconds < 86400:
+        return f"{int(seconds / 3600)} hours"
 
-    if hours < 24:
-        return f"{hours} hr {minutes} min"
-
-    days = seconds // 86400
-    return f"{days} day(s)"
+    return f"{int(seconds / 86400)} days"
 
 
-def classify_data(latest_time, now, market_status):
-    age = now - latest_time
-    session = market_status.get("session", "UNKNOWN")
+def classify_data(timestamp, session):
+    now = datetime.now(timezone.utc)
 
-    if age < timedelta(0):
-        return "INVALID", age
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+
+    age_seconds = max(
+        0,
+        (now - timestamp.astimezone(timezone.utc)).total_seconds()
+    )
+
+    age_text = format_age(age_seconds)
+    same_trading_date = (
+        timestamp.astimezone(EASTERN).date()
+        == now.astimezone(EASTERN).date()
+    )
 
     if session == "REGULAR":
-        if age <= timedelta(minutes=2):
-            return "LIVE", age
+        if age_seconds <= 120:
+            status = "LIVE"
+        elif age_seconds <= 600:
+            status = "DELAYED"
+        else:
+            status = "STALE"
 
-        if age <= timedelta(minutes=10):
-            return "DELAYED", age
+    elif session == "PRE-MARKET":
+        if same_trading_date and age_seconds <= 900:
+            status = "PRE-MARKET DATA"
+        elif age_seconds <= 604800:
+            status = "LAST SESSION"
+        else:
+            status = "STALE"
 
-        return "STALE", age
+    elif session == "AFTER-HOURS":
+        if same_trading_date and age_seconds <= 600:
+            status = "AFTER-HOURS DATA"
+        elif age_seconds <= 604800:
+            status = "LAST SESSION"
+        else:
+            status = "STALE"
 
-    if session == "PRE-MARKET":
-        local_candle_date = latest_time.astimezone(EASTERN).date()
+    else:
+        if age_seconds <= 604800:
+            status = "LAST SESSION"
+        else:
+            status = "STALE"
 
-        if (
-            local_candle_date == now.astimezone(EASTERN).date()
-            and age <= timedelta(minutes=15)
-        ):
-            return "PRE-MARKET DATA", age
-
-        if age <= timedelta(days=7):
-            return "LAST SESSION", age
-
-        return "STALE", age
-
-    if session == "AFTER-HOURS":
-        local_candle_date = latest_time.astimezone(EASTERN).date()
-
-        if (
-            local_candle_date == now.astimezone(EASTERN).date()
-            and age <= timedelta(minutes=10)
-        ):
-            return "AFTER-HOURS DATA", age
-
-        if age <= timedelta(days=7):
-            return "LAST SESSION", age
-
-        return "STALE", age
-
-    if session == "CLOSED":
-        if age <= timedelta(days=7):
-            return "LAST SESSION", age
-
-        return "STALE", age
-
-    return "UNKNOWN", age
+    return {
+        "data_status": status,
+        "candle_age": age_text,
+        "candle_age_seconds": age_seconds,
+        "latest_timestamp": timestamp.isoformat(),
+    }
 
 
 def get_stock_data(symbol, market_status):
-    client = get_market_client()
+    if not ALPACA_API_KEY or not ALPACA_SECRET_KEY:
+        raise ValueError("Alpaca credentials are missing.")
+
+    client = StockHistoricalDataClient(
+        ALPACA_API_KEY,
+        ALPACA_SECRET_KEY
+    )
 
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=10)
@@ -113,60 +111,40 @@ def get_stock_data(symbol, market_status):
         start=start_time,
         end=end_time,
         limit=500,
+        feed=DataFeed.IEX,
         sort=Sort.DESC,
-        feed=DataFeed.IEX
     )
 
-    response = client.get_stock_bars(request)
-    df = response.df
+    bars = client.get_stock_bars(request)
+
+    df = bars.df
 
     if df.empty:
-        raise ValueError(f"No market data returned for {symbol}")
+        raise ValueError("No market data returned.")
 
     if isinstance(df.index, pd.MultiIndex):
-        df = df.xs(symbol, level="symbol")
+        try:
+            df = df.xs(symbol, level="symbol")
+        except KeyError:
+            raise ValueError(f"No data found for {symbol}.")
 
-    df = df.sort_index().copy()
+    df = df.sort_index()
 
     if len(df) < 50:
         raise ValueError(
-            f"Not enough candles for {symbol}: {len(df)}"
+            f"Not enough candles for analysis: {len(df)} found."
         )
 
-    latest_time = pd.Timestamp(df.index[-1])
+    latest_timestamp = df.index[-1]
 
-    if latest_time.tzinfo is None:
-        latest_time = latest_time.tz_localize("UTC")
-
-    latest_time = latest_time.to_pydatetime()
-    now = datetime.now(timezone.utc)
-
-    if latest_time > now + timedelta(minutes=1):
-        raise ValueError(
-            f"Future-dated market data rejected for {symbol}."
-        )
-
-    data_status, age = classify_data(
-        latest_time,
-        now,
-        market_status
+    data_info = classify_data(
+        latest_timestamp.to_pydatetime(),
+        market_status.get("session", "UNKNOWN")
     )
 
-    if data_status in ("INVALID", "UNKNOWN"):
-        raise ValueError(
-            f"Data quality could not be verified for {symbol}."
-        )
+    df = calculate_indicators(df)
 
-    if data_status == "STALE" and market_status.get("session") == "REGULAR":
-        raise ValueError(
-            f"Stale market data for {symbol}. "
-            f"Last candle: {latest_time}."
-        )
-
-    df.attrs["data_status"] = data_status
-    df.attrs["candle_age"] = format_age(age)
-    df.attrs["candle_age_seconds"] = int(age.total_seconds())
-    df.attrs["latest_timestamp"] = latest_time.isoformat()
+    df.attrs.update(data_info)
 
     return df
 
@@ -186,165 +164,168 @@ def calculate_indicators(df):
 
     delta = df["close"].diff()
 
-    gains = delta.clip(lower=0)
-    losses = -delta.clip(upper=0)
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
 
-    avg_gain = gains.ewm(
+    average_gain = gain.ewm(
         alpha=1 / 14,
         adjust=False,
         min_periods=14
     ).mean()
 
-    avg_loss = losses.ewm(
+    average_loss = loss.ewm(
         alpha=1 / 14,
         adjust=False,
         min_periods=14
     ).mean()
 
-    rs = avg_gain / avg_loss.replace(
-        0,
-        float("nan")
-    )
+    rs = average_gain / average_loss.replace(0, float("nan"))
 
     df["rsi"] = 100 - (100 / (1 + rs))
-    df["rsi"] = df["rsi"].fillna(50)
 
-    ema_12 = df["close"].ewm(
-        span=12,
-        adjust=False
-    ).mean()
-
-    ema_26 = df["close"].ewm(
-        span=26,
-        adjust=False
-    ).mean()
-
-    df["macd"] = ema_12 - ema_26
+    df["macd"] = (
+        df["close"].ewm(span=12, adjust=False).mean()
+        -
+        df["close"].ewm(span=26, adjust=False).mean()
+    )
 
     df["macd_signal"] = df["macd"].ewm(
         span=9,
         adjust=False
     ).mean()
 
-    df["volume_average"] = df["volume"].rolling(
-        20
+    df["volume_avg"] = df["volume"].rolling(
+        window=20
     ).mean()
+
+    df["volume_ratio"] = (
+        df["volume"] / df["volume_avg"].replace(0, float("nan"))
+    )
 
     return df
 
 
 def analyze_stock(symbol, market_status):
-    df = get_stock_data(symbol, market_status)
+    try:
+        df = get_stock_data(symbol, market_status)
 
-    data_status = df.attrs["data_status"]
-    candle_age = df.attrs["candle_age"]
-    candle_age_seconds = df.attrs["candle_age_seconds"]
-    latest_timestamp = df.attrs["latest_timestamp"]
+        latest = df.iloc[-1]
+        previous = df.iloc[-2]
 
-    df = calculate_indicators(df)
-    latest = df.iloc[-1]
+        data_status = df.attrs.get(
+            "data_status",
+            "UNKNOWN"
+        )
 
-    bullish_votes = 0
-    bearish_votes = 0
+        candle_age = df.attrs.get(
+            "candle_age",
+            "Unknown"
+        )
 
-    if latest["ema_9"] > latest["ema_21"]:
-        bullish_votes += 1
-    elif latest["ema_9"] < latest["ema_21"]:
-        bearish_votes += 1
+        latest_timestamp = df.attrs.get(
+            "latest_timestamp",
+            "Unknown"
+        )
 
-    if latest["macd"] > latest["macd_signal"]:
-        bullish_votes += 1
-    elif latest["macd"] < latest["macd_signal"]:
-        bearish_votes += 1
+        price = float(latest["close"])
+        ema_9 = float(latest["ema_9"])
+        ema_21 = float(latest["ema_21"])
+        rsi = float(latest["rsi"])
+        macd = float(latest["macd"])
+        macd_signal = float(latest["macd_signal"])
+        volume = float(latest["volume"])
+        volume_avg = float(latest["volume_avg"])
+        volume_ratio = float(latest["volume_ratio"])
 
-    if 50 < latest["rsi"] < 75:
-        bullish_votes += 1
-    elif 25 < latest["rsi"] < 50:
-        bearish_votes += 1
+        bullish_votes = 0
+        bearish_votes = 0
 
-    volume_average = latest["volume_average"]
+        if ema_9 > ema_21:
+            bullish_votes += 1
+        elif ema_9 < ema_21:
+            bearish_votes += 1
 
-    volume_confirmed = (
-        pd.notna(volume_average)
-        and volume_average > 0
-        and latest["volume"] > volume_average
-    )
+        if rsi > 50:
+            bullish_votes += 1
+        elif rsi < 50:
+            bearish_votes += 1
 
-    volume_ratio = (
-        float(latest["volume"] / volume_average)
-        if pd.notna(volume_average) and volume_average > 0
-        else 0.0
-    )
+        if macd > macd_signal:
+            bullish_votes += 1
+        elif macd < macd_signal:
+            bearish_votes += 1
 
-    agreement = max(
-        bullish_votes,
-        bearish_votes
-    ) * 25
+        volume_confirmed = (
+            pd.notna(volume_ratio)
+            and volume_ratio >= 1.0
+        )
 
-    # A directional signal requires a recent candle,
-    # a regular session, and volume confirmation.
-    if market_status.get("session") != "REGULAR":
+        confidence = (
+            max(bullish_votes, bearish_votes) / 3
+        ) * 100
+
         decision = "NO TRADE"
 
-    elif data_status != "LIVE":
-        decision = "NO TRADE"
+        if (
+            market_status.get("session") == "REGULAR"
+            and data_status == "LIVE"
+            and bullish_votes == 3
+            and volume_confirmed
+        ):
+            decision = "LONG"
 
-    elif bullish_votes == 3 and volume_confirmed:
-        decision = "LONG"
+        elif (
+            market_status.get("session") == "REGULAR"
+            and data_status == "LIVE"
+            and bearish_votes == 3
+            and volume_confirmed
+        ):
+            decision = "SHORT"
 
-    elif bearish_votes == 3 and volume_confirmed:
-        decision = "SHORT"
+        return {
+            "symbol": symbol,
+            "decision": decision,
+            "price": price,
+            "ema_9": ema_9,
+            "ema_21": ema_21,
+            "rsi": rsi,
+            "macd": macd,
+            "macd_signal": macd_signal,
+            "volume": volume,
+            "volume_avg": volume_avg,
+            "volume_ratio": volume_ratio,
+            "volume_confirmed": volume_confirmed,
+            "bullish_votes": bullish_votes,
+            "bearish_votes": bearish_votes,
+            "confidence": round(confidence, 1),
+            "data_status": data_status,
+            "candle_age": candle_age,
+            "latest_timestamp": latest_timestamp,
+            "message": "Analysis completed.",
+        }
 
-    else:
-        decision = "NO TRADE"
-
-    return {
-        "symbol": symbol,
-        "price": float(latest["close"]),
-        "ema_9": float(latest["ema_9"]),
-        "ema_21": float(latest["ema_21"]),
-        "rsi": float(latest["rsi"]),
-        "macd": float(latest["macd"]),
-        "volume": int(latest["volume"]),
-        "volume_average": (
-            float(volume_average)
-            if pd.notna(volume_average)
-            else 0.0
-        ),
-        "volume_ratio": volume_ratio,
-        "volume_confirmed": bool(volume_confirmed),
-        "decision": decision,
-        "confidence": int(agreement),
-        "timestamp": latest_timestamp,
-        "candle_age": candle_age,
-        "candle_age_seconds": candle_age_seconds,
-        "data_status": data_status,
-        "market_session": market_status["session"],
-    }
+    except Exception as error:
+        return {
+            "symbol": symbol,
+            "decision": "UNAVAILABLE",
+            "data_status": "UNAVAILABLE",
+            "confidence": 0,
+            "message": str(error),
+        }
 
 
 def scan_watchlist(market_status=None):
-    results = []
-
     if market_status is None:
         market_status = get_market_status()
 
-    for symbol in WATCHLIST:
-        try:
-            results.append(
-                analyze_stock(symbol, market_status)
-            )
+    results = []
 
-        except Exception as error:
-            results.append({
-                "symbol": symbol,
-                "decision": "UNAVAILABLE",
-                "confidence": 0,
-                "error": str(error),
-                "data_status": "UNAVAILABLE",
-                "market_session": market_status.get(
-                    "session", "UNKNOWN"
-                ),
-            })
+    for symbol in WATCHLIST:
+        result = analyze_stock(
+            symbol,
+            market_status
+        )
+
+        results.append(result)
 
     return results
