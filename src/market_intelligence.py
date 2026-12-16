@@ -1,4 +1,6 @@
 
+# Commit message: Integrate volatility into market scanner
+
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -11,6 +13,7 @@ from alpaca.data.enums import DataFeed
 
 from src.config import ALPACA_API_KEY, ALPACA_SECRET_KEY
 from src.market_status import get_market_status
+from src.volatility_engine import analyze_volatility
 
 
 WATCHLIST = [
@@ -69,12 +72,20 @@ def classify_data(timestamp, session, feed_used):
     if timestamp.tzinfo is None:
         timestamp = timestamp.replace(tzinfo=timezone.utc)
 
-    age_seconds = max(
-        0,
-        (
-            now - timestamp.astimezone(timezone.utc)
-        ).total_seconds()
-    )
+    age_seconds = (
+        now - timestamp.astimezone(timezone.utc)
+    ).total_seconds()
+
+    if age_seconds < -5:
+        return {
+            "data_status": "INVALID",
+            "candle_age": "Future timestamp",
+            "candle_age_seconds": age_seconds,
+            "latest_timestamp": timestamp.isoformat(),
+            "feed_used": feed_used,
+        }
+
+    age_seconds = max(0, age_seconds)
 
     same_trading_date = (
         timestamp.astimezone(EASTERN).date()
@@ -169,10 +180,6 @@ def get_stock_data(symbol, market_status):
 
     session = market_status.get("session", "UNKNOWN")
 
-    # --------------------------------------------------
-    # REQUEST IEX
-    # --------------------------------------------------
-
     iex_df = pd.DataFrame()
     iex_error = None
     iex_timestamp = None
@@ -194,16 +201,10 @@ def get_stock_data(symbol, market_status):
     except Exception as error:
         iex_error = str(error)
 
-    # --------------------------------------------------
-    # REQUEST SIP
-    # --------------------------------------------------
-
     sip_df = pd.DataFrame()
     sip_error = None
     sip_timestamp = None
 
-    # Historical SIP requests must end at least 15 minutes ago
-    # on the free/basic data plan.
     sip_end_time = now - timedelta(minutes=16)
 
     try:
@@ -222,10 +223,6 @@ def get_stock_data(symbol, market_status):
 
     except Exception as error:
         sip_error = str(error)
-
-    # --------------------------------------------------
-    # COMPARE BOTH FEEDS
-    # --------------------------------------------------
 
     candidates = []
 
@@ -252,8 +249,6 @@ def get_stock_data(symbol, market_status):
             f"SIP error: {sip_error}."
         )
 
-    # Choose the newest candle.
-    # If timestamps match, prefer IEX.
     selected = max(
         candidates,
         key=lambda item: (
@@ -279,7 +274,6 @@ def get_stock_data(symbol, market_status):
         feed_used
     )
 
-    # Attach diagnostics to the DataFrame.
     data_info.update({
         "iex_error": iex_error,
         "sip_error": sip_error,
@@ -344,6 +338,22 @@ def calculate_indicators(df):
 
     df["rsi"] = 100 - (100 / (1 + rs))
 
+    # Handle all-gain and all-loss periods.
+    df.loc[
+        (average_loss == 0) & (average_gain > 0),
+        "rsi"
+    ] = 100
+
+    df.loc[
+        (average_gain == 0) & (average_loss > 0),
+        "rsi"
+    ] = 0
+
+    df.loc[
+        (average_gain == 0) & (average_loss == 0),
+        "rsi"
+    ] = 50
+
     df["macd"] = (
         df["close"].ewm(
             span=12,
@@ -383,37 +393,18 @@ def analyze_stock(symbol, market_status):
 
         latest = df.iloc[-1]
 
-        data_status = df.attrs.get(
-            "data_status",
-            "UNKNOWN"
-        )
+        volatility = analyze_volatility(df)
 
-        candle_age = df.attrs.get(
-            "candle_age",
-            "Unknown"
-        )
-
-        latest_timestamp = df.attrs.get(
-            "latest_timestamp",
-            "Unknown"
-        )
-
-        feed_used = df.attrs.get(
-            "feed_used",
-            "Unknown"
-        )
+        data_status = df.attrs.get("data_status", "UNKNOWN")
+        candle_age = df.attrs.get("candle_age", "Unknown")
+        latest_timestamp = df.attrs.get("latest_timestamp", "Unknown")
+        feed_used = df.attrs.get("feed_used", "Unknown")
 
         iex_error = df.attrs.get("iex_error")
         sip_error = df.attrs.get("sip_error")
 
-        iex_latest_timestamp = df.attrs.get(
-            "iex_latest_timestamp"
-        )
-
-        sip_latest_timestamp = df.attrs.get(
-            "sip_latest_timestamp"
-        )
-
+        iex_latest_timestamp = df.attrs.get("iex_latest_timestamp")
+        sip_latest_timestamp = df.attrs.get("sip_latest_timestamp")
         feed_error = df.attrs.get("feed_error")
 
         price = float(latest["close"])
@@ -455,21 +446,26 @@ def analyze_stock(symbol, market_status):
 
         decision = "NO TRADE"
 
-        # Only recent IEX data during regular hours
-        # can qualify for a directional signal.
-        if (
+        market_is_regular = (
             market_status.get("session") == "REGULAR"
-            and feed_used == "IEX"
+        )
+
+        valid_feed = (
+            feed_used == "IEX"
             and data_status == "LIVE"
+        )
+
+        if (
+            market_is_regular
+            and valid_feed
             and bullish_votes == 3
             and volume_confirmed
         ):
             decision = "LONG"
 
         elif (
-            market_status.get("session") == "REGULAR"
-            and feed_used == "IEX"
-            and data_status == "LIVE"
+            market_is_regular
+            and valid_feed
             and bearish_votes == 3
             and volume_confirmed
         ):
@@ -495,9 +491,10 @@ def analyze_stock(symbol, market_status):
             "bearish_votes": bearish_votes,
             "confidence": round(confidence, 1),
 
+            "volatility": volatility,
+
             "data_status": data_status,
             "candle_age": candle_age,
-
             "latest_timestamp": latest_timestamp,
             "timestamp": latest_timestamp,
 
@@ -509,9 +506,7 @@ def analyze_stock(symbol, market_status):
             "sip_latest_timestamp": sip_latest_timestamp,
             "feed_error": feed_error,
 
-            "message": (
-                f"Analysis completed using {feed_used}."
-            ),
+            "message": f"Analysis completed using {feed_used}.",
         }
 
     except Exception as error:
@@ -522,9 +517,14 @@ def analyze_stock(symbol, market_status):
             "data_status": "UNAVAILABLE",
             "confidence": 0,
 
+            "volatility": {
+                "available": False,
+                "status": "UNAVAILABLE",
+                "reason": "Market analysis failed.",
+            },
+
             "timestamp": "Unavailable",
             "latest_timestamp": "Unavailable",
-
             "feed_used": "Unavailable",
 
             "iex_error": None,
