@@ -6,6 +6,7 @@ from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
 from alpaca.data.enums import DataFeed
+from alpaca.common.enums import Sort
 
 from src.config import ALPACA_API_KEY, ALPACA_SECRET_KEY
 
@@ -35,6 +36,7 @@ def get_stock_data(symbol):
         start=start_time,
         end=end_time,
         limit=500,
+        sort=Sort.DESC,
         feed=DataFeed.IEX
     )
 
