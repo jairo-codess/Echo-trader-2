@@ -7,7 +7,7 @@ import pandas as pd
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
-from alpaca.data.enums import DataFeed, Sort
+from alpaca.data.enums import DataFeed
 
 from src.config import ALPACA_API_KEY, ALPACA_SECRET_KEY
 from src.market_status import get_market_status
@@ -50,6 +50,7 @@ def classify_data(timestamp, session):
     )
 
     age_text = format_age(age_seconds)
+
     same_trading_date = (
         timestamp.astimezone(EASTERN).date()
         == now.astimezone(EASTERN).date()
@@ -112,11 +113,9 @@ def get_stock_data(symbol, market_status):
         end=end_time,
         limit=500,
         feed=DataFeed.IEX,
-        sort=Sort.DESC,
     )
 
     bars = client.get_stock_bars(request)
-
     df = bars.df
 
     if df.empty:
@@ -143,7 +142,6 @@ def get_stock_data(symbol, market_status):
     )
 
     df = calculate_indicators(df)
-
     df.attrs.update(data_info)
 
     return df
@@ -179,14 +177,23 @@ def calculate_indicators(df):
         min_periods=14
     ).mean()
 
-    rs = average_gain / average_loss.replace(0, float("nan"))
+    rs = average_gain / average_loss.replace(
+        0,
+        float("nan")
+    )
 
     df["rsi"] = 100 - (100 / (1 + rs))
 
     df["macd"] = (
-        df["close"].ewm(span=12, adjust=False).mean()
+        df["close"].ewm(
+            span=12,
+            adjust=False
+        ).mean()
         -
-        df["close"].ewm(span=26, adjust=False).mean()
+        df["close"].ewm(
+            span=26,
+            adjust=False
+        ).mean()
     )
 
     df["macd_signal"] = df["macd"].ewm(
@@ -199,7 +206,8 @@ def calculate_indicators(df):
     ).mean()
 
     df["volume_ratio"] = (
-        df["volume"] / df["volume_avg"].replace(0, float("nan"))
+        df["volume"]
+        / df["volume_avg"].replace(0, float("nan"))
     )
 
     return df
@@ -210,7 +218,6 @@ def analyze_stock(symbol, market_status):
         df = get_stock_data(symbol, market_status)
 
         latest = df.iloc[-1]
-        previous = df.iloc[-2]
 
         data_status = df.attrs.get(
             "data_status",
