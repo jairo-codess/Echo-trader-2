@@ -1,4 +1,6 @@
 
+# Commit message: Integrate AI ranking and portfolio risk into dashboard
+
 import streamlit as st
 from datetime import datetime
 
@@ -7,13 +9,18 @@ from src.system_check import run_system_check
 from src.alpaca_client import get_account_overview
 from src.market_intelligence import scan_watchlist
 from src.market_status import get_market_status
+
 from src.risk_manager import (
     get_risk_settings,
     update_account_risk_state,
     evaluate_trade,
 )
+
+from src.risk_analytics import analyze_portfolio_risk
+
 from src.database import log_decision
 from src.ai_engine import rank_opportunities
+
 from src.portfolio_manager import (
     get_portfolio_summary,
     calculate_exposure_percent,
@@ -27,7 +34,10 @@ st.set_page_config(
 )
 
 st.title("ECHO 3.0")
-st.caption("AI-Powered Market Intelligence, Portfolio Analysis & Risk System")
+
+st.caption(
+    "AI-Powered Market Intelligence, Portfolio Analysis & Risk System"
+)
 
 st.warning(
     "PAPER ACCOUNT ONLY — Order execution is disabled. "
@@ -35,17 +45,47 @@ st.warning(
 )
 
 
+# --------------------------------------------------
+# HELPERS
+# --------------------------------------------------
+
 def display_value(value, fallback="Unavailable"):
     if value is None or value == "":
         return fallback
+
     return str(value)
 
 
 def safe_float(value, default=0.0):
-    try:
-        return float(value)
-    except (TypeError, ValueError):
+    if isinstance(value, bool):
         return default
+
+    try:
+        result = float(value)
+
+        if result != result or abs(result) == float("inf"):
+            return default
+
+        return result
+
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def money(value):
+    number = safe_float(value, None)
+
+    if number is None:
+        return "Unavailable"
+
+    return f"${number:,.2f}"
+
+
+def show_status(label, approved, reason):
+    if approved:
+        st.success(f"{label}: PASSED")
+    else:
+        st.error(f"{label}: BLOCKED — {reason}")
 
 
 # --------------------------------------------------
@@ -57,21 +97,25 @@ st.subheader("System Status")
 if st.button("Refresh System Checks"):
     st.rerun()
 
-checks = run_system_check()
+try:
+    checks = run_system_check()
 
-for name, status in checks.items():
-    if status in (
-        "Ready",
-        "Connected",
-        "Configured",
-        "PAPER MODE",
-        "Initialized",
-        "DISABLED",
-        "LOCKED",
-    ):
-        st.success(f"{name}: {status}")
-    else:
-        st.warning(f"{name}: {status}")
+    for name, status in checks.items():
+        if status in (
+            "Ready",
+            "Connected",
+            "Configured",
+            "PAPER MODE",
+            "Initialized",
+            "DISABLED",
+            "LOCKED",
+        ):
+            st.success(f"{name}: {status}")
+        else:
+            st.warning(f"{name}: {status}")
+
+except Exception as error:
+    st.error(f"System checks failed: {error}")
 
 st.divider()
 
@@ -84,6 +128,10 @@ st.subheader("Market Session")
 
 try:
     market = get_market_status()
+
+    if not isinstance(market, dict):
+        raise ValueError("Market status returned invalid data.")
+
 except Exception as error:
     market = {
         "session": "UNKNOWN",
@@ -93,7 +141,13 @@ except Exception as error:
 session = market.get("session", "UNKNOWN")
 
 st.metric("Current Session", session)
-st.write(market.get("message", "Market status unavailable."))
+
+st.write(
+    market.get(
+        "message",
+        "Market status unavailable.",
+    )
+)
 
 st.caption(
     "Market clock checked: "
@@ -116,8 +170,8 @@ st.divider()
 st.subheader("Account Overview")
 
 account_data = None
-equity = 0.0
-buying_power = 0.0
+equity = None
+buying_power = None
 positions = []
 risk_status = None
 account_error = None
@@ -125,9 +179,29 @@ account_error = None
 try:
     account_data = get_account_overview()
 
-    equity = safe_float(account_data.get("equity"))
-    buying_power = safe_float(account_data.get("buying_power"))
+    if not isinstance(account_data, dict):
+        raise ValueError("Account response is invalid.")
+
+    equity = safe_float(
+        account_data.get("equity"),
+        None,
+    )
+
+    buying_power = safe_float(
+        account_data.get("buying_power"),
+        None,
+    )
+
     positions = account_data.get("positions", [])
+
+    if not isinstance(positions, (list, tuple)):
+        raise ValueError("Broker positions response is invalid.")
+
+    if equity is None or equity <= 0:
+        raise ValueError("Account equity is unavailable.")
+
+    if buying_power is None or buying_power < 0:
+        raise ValueError("Buying power is unavailable.")
 
     risk_status = update_account_risk_state(
         equity=equity,
@@ -136,15 +210,22 @@ try:
 
 except Exception as error:
     account_error = str(error)
-    st.error(f"Account or risk system unavailable: {account_error}")
+
+    st.error(
+        f"Account or risk system unavailable: {account_error}"
+    )
 
 c1, c2, c3, c4 = st.columns(4)
 
-if account_data:
-    c1.metric("Account Equity", f"${equity:,.2f}")
-    c2.metric("Buying Power", f"${buying_power:,.2f}")
+if account_data and equity is not None:
+    c1.metric("Account Equity", money(equity))
+    c2.metric("Buying Power", money(buying_power))
     c3.metric("Open Positions", len(positions))
-    c4.metric("Account Status", account_data.get("status", "Unknown"))
+    c4.metric(
+        "Account Status",
+        account_data.get("status", "Unknown"),
+    )
+
 else:
     c1.metric("Account Equity", "Unavailable")
     c2.metric("Buying Power", "Unavailable")
@@ -163,78 +244,158 @@ st.divider()
 
 st.subheader("Portfolio Intelligence")
 
-portfolio = get_portfolio_summary(positions)
+portfolio = None
+portfolio_risk = None
 
-exposure_percent = calculate_exposure_percent(
-    portfolio["total_exposure"],
-    equity,
-)
+try:
+    portfolio = get_portfolio_summary(positions)
 
-p1, p2, p3, p4 = st.columns(4)
-
-p1.metric(
-    "Total Position Exposure",
-    f"${portfolio['total_exposure']:,.2f}",
-)
-
-p2.metric(
-    "Exposure vs Equity",
-    f"{exposure_percent:.2f}%"
-    if exposure_percent is not None else "Unavailable",
-)
-
-p3.metric(
-    "Unrealized P&L",
-    f"${portfolio['total_unrealized_pnl']:,.2f}",
-)
-
-p4.metric(
-    "Position Count",
-    portfolio["position_count"],
-)
-
-st.caption(
-    "Portfolio values are broker-reported snapshots. "
-    "Unrealized P&L is not realized profit."
-)
-
-if portfolio["unknown_market_values"]:
-    st.warning(
-        f"{portfolio['unknown_market_values']} position(s) have "
-        "unavailable market values. Exposure visibility is incomplete."
+    portfolio_risk = analyze_portfolio_risk(
+        positions=positions,
+        equity=equity,
     )
 
-if portfolio["positions"]:
-    st.markdown("#### Open Position Breakdown")
+except Exception as error:
+    st.error(f"Portfolio analysis failed: {error}")
 
-    st.dataframe(
-        [
-            {
+if portfolio:
+
+    exposure_percent = calculate_exposure_percent(
+        portfolio["total_exposure"],
+        equity if equity is not None else 0,
+    )
+
+    p1, p2, p3, p4 = st.columns(4)
+
+    p1.metric(
+        "Total Position Exposure",
+        money(portfolio["total_exposure"]),
+    )
+
+    p2.metric(
+        "Exposure vs Equity",
+        (
+            f"{exposure_percent:.2f}%"
+            if exposure_percent is not None
+            else "Unavailable"
+        ),
+    )
+
+    p3.metric(
+        "Unrealized P&L",
+        money(portfolio["total_unrealized_pnl"]),
+    )
+
+    p4.metric(
+        "Position Count",
+        portfolio["position_count"],
+    )
+
+    st.caption(
+        "Portfolio values are broker-reported snapshots. "
+        "Unrealized P&L is not realized profit."
+    )
+
+    if portfolio["unknown_market_values"]:
+        st.warning(
+            f"{portfolio['unknown_market_values']} position(s) "
+            "have unavailable market values. "
+            "Exposure visibility is incomplete."
+        )
+
+    if portfolio["positions"]:
+        st.markdown("#### Open Position Breakdown")
+
+        position_rows = []
+
+        for item in portfolio["positions"]:
+            position_rows.append({
                 "Symbol": item["symbol"],
                 "Side": item["side"],
                 "Quantity": item["quantity"],
-                "Market Value": (
-                    f"${item['market_value']:,.2f}"
-                    if item["market_value"] is not None
+                "Market Value": money(item["market_value"]),
+                "Average Entry": money(item["average_entry"]),
+                "Current Price": money(item["current_price"]),
+                "Unrealized P&L": money(item["unrealized_pnl"]),
+                "P&L %": (
+                    f"{item['unrealized_pnl_percent']:.2f}%"
+                    if item["unrealized_pnl_percent"] is not None
                     else "Unavailable"
                 ),
-                "Average Entry": f"${item['average_entry']:,.2f}",
-                "Current Price": f"${item['current_price']:,.2f}",
-                "Unrealized P&L": f"${item['unrealized_pnl']:,.2f}",
-                "P&L %": f"{item['unrealized_pnl_percent']:.2f}%",
-            }
-            for item in portfolio["positions"]
-        ],
-        use_container_width=True,
-        hide_index=True,
-    )
+            })
+
+        st.dataframe(
+            position_rows,
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    else:
+        st.info("No open positions reported by Alpaca.")
+
 else:
-    st.info("No open positions reported by Alpaca.")
+    st.warning("Portfolio information is unavailable.")
+
+if portfolio_risk:
+
+    st.markdown("#### Portfolio Risk Analytics")
+
+    pr1, pr2, pr3 = st.columns(3)
+
+    pr1.metric(
+        "Gross Exposure",
+        money(portfolio_risk.get("gross_exposure")),
+    )
+
+    exposure_ratio = portfolio_risk.get("exposure_ratio")
+
+    pr2.metric(
+        "Exposure Ratio",
+        (
+            f"{exposure_ratio * 100:.2f}%"
+            if exposure_ratio is not None
+            else "Unavailable"
+        ),
+    )
+
+    stop_ratio = portfolio_risk.get("stop_risk_ratio")
+
+    pr3.metric(
+        "Estimated Stop Risk",
+        (
+            f"{stop_ratio * 100:.2f}%"
+            if stop_ratio is not None
+            else "Unavailable"
+        ),
+    )
+
+    if portfolio_risk.get("approved"):
+        st.success("Portfolio risk checks passed.")
+
+    else:
+        st.warning(
+            "Portfolio risk restriction: "
+            + portfolio_risk.get(
+                "reason",
+                "Portfolio risk checks did not pass.",
+            )
+        )
+
+    if portfolio_risk.get("unknown_stop_count", 0) > 0:
+        st.warning(
+            f"{portfolio_risk['unknown_stop_count']} position(s) "
+            "have unknown stop risk. Protective orders have not "
+            "been verified by this system."
+        )
+
+    if portfolio_risk.get("unknown_exposure_count", 0) > 0:
+        st.error(
+            "One or more position exposures are unknown."
+        )
 
 st.caption(
-    "ECHO currently reports broker positions but does not yet "
-    "manage protective stops for existing positions. "
-    "Combined stop-loss risk is not yet verified."
+    "Portfolio risk analytics estimates exposure and stop risk. "
+    "It does not verify actual broker protective orders."
 )
 
 st.divider()
@@ -270,7 +431,20 @@ r4.metric(
     f"{settings['max_drawdown'] * 100:.0f}%",
 )
 
+r5, r6 = st.columns(2)
+
+r5.metric(
+    "Maximum Open Positions",
+    settings["max_open_positions"],
+)
+
+r6.metric(
+    "Maximum Gross Exposure",
+    f"{settings['max_gross_exposure'] * 100:.0f}%",
+)
+
 if risk_status:
+
     daily_loss = risk_status.get("daily_loss_percent")
     drawdown = risk_status.get("drawdown_percent")
 
@@ -278,35 +452,48 @@ if risk_status:
 
     rc1.metric(
         "Observed Daily Loss",
-        f"{daily_loss * 100:.2f}%"
-        if daily_loss is not None else "Unavailable",
+        (
+            f"{daily_loss * 100:.2f}%"
+            if daily_loss is not None
+            else "Unavailable"
+        ),
     )
 
     rc2.metric(
         "Observed Drawdown",
-        f"{drawdown * 100:.2f}%"
-        if drawdown is not None else "Unavailable",
+        (
+            f"{drawdown * 100:.2f}%"
+            if drawdown is not None
+            else "Unavailable"
+        ),
     )
 
     if risk_status.get("approved"):
         st.success("Current account risk checks passed.")
+
     else:
         st.error(
             "RISK LOCKOUT: "
-            + risk_status.get("reason", "Risk check failed.")
+            + risk_status.get(
+                "reason",
+                "Risk check failed.",
+            )
         )
 
     if risk_status.get("daily_start_equity"):
         st.caption(
-            f"Daily baseline: "
-            f"${risk_status['daily_start_equity']:,.2f}"
+            "Daily baseline: "
+            + money(risk_status["daily_start_equity"])
         )
 
     if risk_status.get("high_water_mark"):
         st.caption(
-            f"Recorded high-water mark: "
-            f"${risk_status['high_water_mark']:,.2f}"
+            "Recorded high-water mark: "
+            + money(risk_status["high_water_mark"])
         )
+
+else:
+    st.error("Risk baseline unavailable. New approvals are blocked.")
 
 st.caption(
     "Risk baselines use persisted account snapshots. "
@@ -317,14 +504,14 @@ st.divider()
 
 
 # --------------------------------------------------
-# MARKET INTELLIGENCE
+# MARKET INTELLIGENCE SCANNER
 # --------------------------------------------------
 
 st.subheader("ECHO Market Intelligence")
 
 st.caption(
     "One-minute candles | EMA 9/21 | RSI | MACD | "
-    "Volume confirmation | IEX live-data qualification"
+    "Volume confirmation | Volatility analysis"
 )
 
 st.caption(
@@ -332,18 +519,18 @@ st.caption(
     "probabilities of profit."
 )
 
-if st.button("RUN / REFRESH MARKET SCAN", type="primary"):
-    if session != "REGULAR":
-        st.warning(
-            "The scan can be reviewed outside regular hours, "
-            "but trade qualification requires regular hours."
-        )
-
+if st.button(
+    "RUN / REFRESH MARKET SCAN",
+    type="primary",
+):
     if session == "UNKNOWN":
         st.error("Market status unavailable. Scan blocked.")
 
     else:
-        with st.spinner("Scanning watchlist and ranking opportunities..."):
+        with st.spinner(
+            "Scanning watchlist and ranking opportunities..."
+        ):
+
             try:
                 raw_results = scan_watchlist(market)
 
@@ -353,28 +540,50 @@ if st.button("RUN / REFRESH MARKET SCAN", type="primary"):
                 )
 
                 st.session_state["scan_results"] = (
-                    intelligence["all_results"]
+                    intelligence.get("all_results", raw_results)
                 )
 
                 st.session_state["intelligence"] = intelligence
 
                 st.session_state["scan_timestamp"] = (
-                    datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    datetime.now().strftime(
+                        "%Y-%m-%d %H:%M:%S"
+                    )
                 )
 
-                for item in intelligence["all_results"]:
-                    log_decision(
-                        symbol=item.get("symbol", "UNKNOWN"),
-                        decision=item.get("decision", "UNAVAILABLE"),
-                        confidence=item.get("confidence", 0),
-                        explanation=item.get("message", ""),
-                    )
+                for item in intelligence.get("all_results", []):
+
+                    try:
+                        log_decision(
+                            symbol=item.get("symbol", "UNKNOWN"),
+                            decision=item.get(
+                                "decision",
+                                "UNAVAILABLE",
+                            ),
+                            confidence=item.get("confidence", 0),
+                            explanation=item.get(
+                                "message",
+                                "",
+                            ),
+                        )
+
+                    except Exception as log_error:
+                        st.warning(
+                            f"Decision logging failed for "
+                            f"{item.get('symbol', 'UNKNOWN')}: "
+                            f"{log_error}"
+                        )
 
             except Exception as error:
                 st.error(f"Market scan failed: {error}")
 
+
 results = st.session_state.get("scan_results", [])
-intelligence = st.session_state.get("intelligence", {})
+
+intelligence = st.session_state.get(
+    "intelligence",
+    {},
+)
 
 
 # --------------------------------------------------
@@ -382,76 +591,134 @@ intelligence = st.session_state.get("intelligence", {})
 # --------------------------------------------------
 
 if intelligence:
+
     st.subheader("AI Opportunity Ranking")
 
-    regime = intelligence.get("regime", {})
-
-    regime_name = regime.get("regime", "UNCONFIRMED")
-
-    st.metric("Watchlist Regime", regime_name)
-    st.write(regime.get("description", "Regime unavailable."))
-
-    b1, b2, b3 = st.columns(3)
-
-    b1.metric(
-        "Bullish Symbols",
-        regime.get("bullish_symbols", 0),
-    )
-
-    b2.metric(
-        "Bearish Symbols",
-        regime.get("bearish_symbols", 0),
-    )
-
-    b3.metric(
-        "Eligible Data Sources",
-        regime.get("eligible_symbols", 0),
-    )
-
-    st.caption(
-        "Regime represents the direction of eligible stocks "
-        "in this watchlist. It is not a broad-market index reading."
-    )
-
-    opportunities = intelligence.get(
-        "ranked_opportunities",
-        [],
+    # Current ai_engine.py returns regime as a string.
+    regime_name = intelligence.get(
+        "regime",
+        "UNKNOWN",
     )
 
     st.metric(
-        "Qualified Directional Setups",
-        intelligence.get("qualified_count", 0),
+        "Watchlist Market Regime",
+        regime_name,
     )
 
-    if opportunities:
+    st.caption(
+        "Regime is calculated from eligible watchlist symbols."
+    )
+
+    confirmation = intelligence.get(
+        "market_confirmation",
+        {},
+    )
+
+    st.markdown("#### SPY / QQQ Market Confirmation")
+
+    if isinstance(confirmation, dict):
+
+        confirmation_status = confirmation.get(
+            "status",
+            confirmation.get("regime", "UNKNOWN"),
+        )
+
+        st.write(
+            f"Market confirmation status: {confirmation_status}"
+        )
+
+        if confirmation.get("approved") is False:
+            st.warning(
+                confirmation.get(
+                    "reason",
+                    "Market confirmation did not approve a direction.",
+                )
+            )
+
+        for key in ("spy", "qqq"):
+            index_data = confirmation.get(key)
+
+            if isinstance(index_data, dict):
+                st.write(
+                    f"{key.upper()}: "
+                    f"{index_data.get('direction', 'Unavailable')} "
+                    f"| {index_data.get('data_status', 'Unknown')}"
+                )
+
+    else:
+        st.warning("Market confirmation information unavailable.")
+
+    st.divider()
+
+    ranked = intelligence.get("ranked", [])
+
+    st.metric(
+        "Qualified Directional Setups",
+        intelligence.get("qualified_count", len(ranked)),
+    )
+
+    st.write(
+        "Ranking status: "
+        + intelligence.get("status", "UNKNOWN")
+    )
+
+    if ranked:
+
         st.markdown("#### Strongest Setups")
 
-        for item in opportunities:
-            rank = item.get("opportunity_rank", "-")
+        for index, item in enumerate(ranked, start=1):
+
             symbol = item.get("symbol", "UNKNOWN")
             decision = item.get("decision", "NO TRADE")
-            score = item.get("opportunity_score", 0)
+            score = item.get("score", 0)
 
             with st.expander(
-                f"#{rank} {symbol} — {decision} | "
+                f"#{index} {symbol} — {decision} | "
                 f"Opportunity Score: {score}/100",
-                expanded=(rank == 1),
+                expanded=(index == 1),
             ):
+
                 st.write(
                     item.get(
-                        "opportunity_reason",
+                        "reason",
                         "No explanation available.",
                     )
                 )
 
                 st.write(
-                    f"Price: ${safe_float(item.get('price')):,.2f}"
+                    f"Price: {money(item.get('price'))}"
                 )
 
                 st.write(
                     f"RSI: {safe_float(item.get('rsi')):.2f} | "
                     f"Relative Volume: "
                     f"{safe_float(item.get('volume_ratio')):.2f}x"
+                )
+
+                volatility = item.get("volatility", {})
+
+                if isinstance(volatility, dict):
+                    st.write(
+                        "Volatility: "
+                        + str(
+                            volatility.get(
+                                "status",
+                                "Unknown",
+                            )
+                        )
+                    )
+
+                st.write(
+                    "Volatility filter: "
+                    + str(
+                        item.get(
+                            "volatility_filter",
+                            {},
+                        ).get(
+                            "reason",
+                            "Approved",
+                        )
+                    )
                 )
 
                 if decision == "SHORT":
@@ -462,8 +729,37 @@ if intelligence:
 
     else:
         st.info(
-            "No qualified opportunities. ECHO will not force a trade."
+            "No qualified opportunities. "
+            "ECHO will not force a trade."
         )
+
+    rejected = intelligence.get("rejected", [])
+
+    st.markdown("#### Rejected Opportunities")
+
+    st.metric(
+        "Rejected Setups",
+        len(rejected),
+    )
+
+    if rejected:
+        st.dataframe(
+            [
+                {
+                    "Symbol": item.get("symbol", "UNKNOWN"),
+                    "Reason": item.get(
+                        "reason",
+                        "No reason supplied.",
+                    ),
+                }
+                for item in rejected
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    else:
+        st.success("No rejected directional setups.")
 
     st.divider()
 
@@ -473,14 +769,18 @@ if intelligence:
 # --------------------------------------------------
 
 if results:
+
     st.subheader("Full Market Scanner")
 
     st.caption(
         "Last scan: "
-        + display_value(st.session_state.get("scan_timestamp"))
+        + display_value(
+            st.session_state.get("scan_timestamp")
+        )
     )
 
     for result in results:
+
         symbol = result.get("symbol", "UNKNOWN")
         decision = result.get("decision", "UNAVAILABLE")
         data_status = result.get("data_status", "UNKNOWN")
@@ -490,14 +790,19 @@ if results:
         with st.expander(
             f"{symbol} — {decision} | {data_status} | "
             f"{confidence}% indicator agreement",
-            expanded=False,
         ):
+
             if data_status == "LIVE" and feed_used == "IEX":
                 st.success("LIVE IEX DATA")
+
             elif data_status in ("DELAYED", "LAST SESSION"):
-                st.warning("DELAYED / LAST SESSION DATA — No approval")
+                st.warning(
+                    "DELAYED / LAST SESSION DATA — No approval"
+                )
+
             elif data_status == "STALE":
                 st.error("STALE DATA — No approval")
+
             else:
                 st.info(f"Data status: {data_status}")
 
@@ -506,6 +811,7 @@ if results:
             d1, d2 = st.columns(2)
 
             d1.metric("Data Feed", feed_used)
+
             d2.metric(
                 "Candle Age",
                 display_value(result.get("candle_age")),
@@ -532,22 +838,28 @@ if results:
                 )
 
             with st.expander("Feed Request Details"):
+
                 for label, key in (
                     ("IEX request", "iex_error"),
                     ("SIP request", "sip_error"),
                     ("General feed information", "feed_error"),
                 ):
+
                     error = result.get(key)
+
                     st.write(
-                        f"{label}: {error or 'No reported error'}"
+                        f"{label}: "
+                        f"{error or 'No reported error'}"
                     )
 
             if decision == "UNAVAILABLE":
+
                 st.error(
                     result.get("error")
                     or result.get("message")
                     or "Market data unavailable."
                 )
+
                 continue
 
             st.divider()
@@ -556,7 +868,7 @@ if results:
 
             a.metric(
                 "Last Price",
-                f"${safe_float(result.get('price')):,.2f}",
+                money(result.get("price")),
             )
 
             b.metric(
@@ -570,8 +882,8 @@ if results:
             )
 
             st.write(
-                f"EMA 9: ${safe_float(result.get('ema_9')):.2f} | "
-                f"EMA 21: ${safe_float(result.get('ema_21')):.2f}"
+                f"EMA 9: {money(result.get('ema_9'))} | "
+                f"EMA 21: {money(result.get('ema_21'))}"
             )
 
             st.write(
@@ -581,9 +893,30 @@ if results:
             )
 
             st.write(
-                f"Bullish votes: {result.get('bullish_votes', 0)}/3 | "
-                f"Bearish votes: {result.get('bearish_votes', 0)}/3"
+                f"Bullish votes: "
+                f"{result.get('bullish_votes', 0)}/3 | "
+                f"Bearish votes: "
+                f"{result.get('bearish_votes', 0)}/3"
             )
+
+            volatility = result.get("volatility", {})
+
+            if isinstance(volatility, dict):
+
+                st.markdown("#### Volatility Analysis")
+
+                st.write(
+                    "Status: "
+                    + str(
+                        volatility.get(
+                            "status",
+                            "Unavailable",
+                        )
+                    )
+                )
+
+                if volatility.get("reason"):
+                    st.caption(volatility["reason"])
 
             st.caption(
                 "Indicator agreement is not a probability of profit."
@@ -608,7 +941,26 @@ if results:
             if not risk_status.get("approved"):
                 st.error(
                     "BLOCKED — "
-                    + risk_status.get("reason", "Risk lockout.")
+                    + risk_status.get(
+                        "reason",
+                        "Account risk lockout.",
+                    )
+                )
+                continue
+
+            if not portfolio_risk:
+                st.error(
+                    "BLOCKED — Portfolio risk information unavailable."
+                )
+                continue
+
+            if not portfolio_risk.get("approved"):
+                st.error(
+                    "BLOCKED — Portfolio risk restrictions: "
+                    + portfolio_risk.get(
+                        "reason",
+                        "Portfolio risk checks failed.",
+                    )
                 )
                 continue
 
@@ -621,8 +973,8 @@ if results:
 
             if decision != "LONG":
                 st.info(
-                    "NO TRADE — Scanner did not identify an eligible "
-                    "long setup."
+                    "NO TRADE — Scanner did not identify an "
+                    "eligible LONG setup."
                 )
                 continue
 
@@ -645,46 +997,55 @@ if results:
             )
 
             if approval.get("approved"):
+
                 st.success(
                     "RISK CHECK PASSED — PAPER PREVIEW ONLY"
                 )
 
                 st.write(
-                    f"Estimated quantity: {approval['quantity']} shares"
+                    f"Estimated quantity: "
+                    f"{approval['quantity']} shares"
                 )
 
                 st.write(
                     f"Position value: "
-                    f"${approval['position_value']:,.2f}"
+                    f"{money(approval['position_value'])}"
                 )
 
                 st.write(
                     f"Estimated risk at stop: "
-                    f"${approval['risk_amount']:,.2f}"
+                    f"{money(approval['risk_amount'])}"
                 )
 
                 st.write(
                     f"Illustrative stop: "
-                    f"${approval['stop_price']:.2f}"
+                    f"{money(approval['stop_price'])}"
                 )
 
                 st.write(
                     f"Illustrative take profit: "
-                    f"${approval['take_profit_price']:.2f}"
+                    f"{money(approval['take_profit_price'])}"
                 )
 
             else:
+
                 st.error(
                     "BLOCKED — "
-                    + approval.get("reason", "Risk check failed.")
+                    + approval.get(
+                        "reason",
+                        "Risk check failed.",
+                    )
                 )
 
             st.caption(
-                "Approval is a calculation only. No order is submitted."
+                "Approval is a calculation only. "
+                "No order is submitted."
             )
 
 else:
-    st.info("Run a market scan to generate the first analysis.")
+    st.info(
+        "Run a market scan to generate the first analysis."
+    )
 
 st.divider()
 
@@ -695,19 +1056,24 @@ st.divider()
 
 st.subheader("Execution Safety")
 
-st.success(
-    "Trading mode: PAPER"
-    if PAPER_MODE
-    else "Trading mode: BLOCKED"
-)
+if PAPER_MODE:
+    st.success("Trading Mode: PAPER")
 
-st.write("Market analysis: Enabled")
-st.write("Opportunity ranking: Enabled")
-st.write("Portfolio analysis: Enabled")
-st.write("Independent risk checks: Enabled")
-st.write("Short-sale approval: Blocked")
-st.write("Order execution: DISABLED")
-st.write("Live trading: LOCKED")
+else:
+    st.error(
+        "PAPER_MODE is disabled. Dashboard approvals are blocked."
+    )
+
+st.write("Market Intelligence: Enabled")
+st.write("AI Opportunity Ranking: Enabled")
+st.write("Signal Validation: Enabled")
+st.write("SPY / QQQ Confirmation: Enabled")
+st.write("Volatility Filtering: Enabled")
+st.write("Portfolio Risk Analytics: Enabled")
+st.write("Account Risk Management: Enabled")
+st.write("Short-Sale Approval: BLOCKED")
+st.write("Order Execution: DISABLED")
+st.write("Live Trading: LOCKED")
 
 st.divider()
 
