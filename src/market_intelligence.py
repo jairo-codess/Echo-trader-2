@@ -28,13 +28,10 @@ EASTERN = ZoneInfo("America/New_York")
 def format_age(seconds):
     if seconds < 60:
         return f"{int(seconds)} seconds"
-
     if seconds < 3600:
         return f"{int(seconds / 60)} minutes"
-
     if seconds < 86400:
         return f"{int(seconds / 3600)} hours"
-
     return f"{int(seconds / 86400)} days"
 
 
@@ -48,8 +45,6 @@ def classify_data(timestamp, session):
         0,
         (now - timestamp.astimezone(timezone.utc)).total_seconds()
     )
-
-    age_text = format_age(age_seconds)
 
     same_trading_date = (
         timestamp.astimezone(EASTERN).date()
@@ -88,7 +83,7 @@ def classify_data(timestamp, session):
 
     return {
         "data_status": status,
-        "candle_age": age_text,
+        "candle_age": format_age(age_seconds),
         "candle_age_seconds": age_seconds,
         "latest_timestamp": timestamp.isoformat(),
     }
@@ -111,7 +106,7 @@ def get_stock_data(symbol, market_status):
         timeframe=TimeFrame.Minute,
         start=start_time,
         end=end_time,
-        limit=500,
+        limit=10000,
         feed=DataFeed.IEX,
     )
 
@@ -308,6 +303,7 @@ def analyze_stock(symbol, market_status):
             "data_status": data_status,
             "candle_age": candle_age,
             "latest_timestamp": latest_timestamp,
+            "timestamp": latest_timestamp,
             "message": "Analysis completed.",
         }
 
@@ -317,6 +313,8 @@ def analyze_stock(symbol, market_status):
             "decision": "UNAVAILABLE",
             "data_status": "UNAVAILABLE",
             "confidence": 0,
+            "timestamp": "Unavailable",
+            "latest_timestamp": "Unavailable",
             "message": str(error),
         }
 
@@ -328,11 +326,8 @@ def scan_watchlist(market_status=None):
     results = []
 
     for symbol in WATCHLIST:
-        result = analyze_stock(
-            symbol,
-            market_status
+        results.append(
+            analyze_stock(symbol, market_status)
         )
-
-        results.append(result)
 
     return results
