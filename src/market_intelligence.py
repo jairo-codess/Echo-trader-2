@@ -1,5 +1,6 @@
 
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -15,6 +16,8 @@ from src.market_status import get_market_status
 
 WATCHLIST = ["NVDA", "TSLA", "AMD", "MU", "ORCL", "INTC"]
 
+EASTERN = ZoneInfo("America/New_York")
+
 
 def get_market_client():
     if not ALPACA_API_KEY or not ALPACA_SECRET_KEY:
@@ -24,6 +27,78 @@ def get_market_client():
         ALPACA_API_KEY,
         ALPACA_SECRET_KEY
     )
+
+
+def format_age(age):
+    seconds = max(0, int(age.total_seconds()))
+
+    if seconds < 60:
+        return f"{seconds} sec"
+
+    if seconds < 3600:
+        return f"{seconds // 60} min"
+
+    hours = seconds // 3600
+    minutes = (seconds % 3600) // 60
+
+    if hours < 24:
+        return f"{hours} hr {minutes} min"
+
+    days = seconds // 86400
+    return f"{days} day(s)"
+
+
+def classify_data(latest_time, now, market_status):
+    age = now - latest_time
+    session = market_status.get("session", "UNKNOWN")
+
+    if age < timedelta(0):
+        return "INVALID", age
+
+    if session == "REGULAR":
+        if age <= timedelta(minutes=2):
+            return "LIVE", age
+
+        if age <= timedelta(minutes=10):
+            return "DELAYED", age
+
+        return "STALE", age
+
+    if session == "PRE-MARKET":
+        local_candle_date = latest_time.astimezone(EASTERN).date()
+
+        if (
+            local_candle_date == now.astimezone(EASTERN).date()
+            and age <= timedelta(minutes=15)
+        ):
+            return "PRE-MARKET DATA", age
+
+        if age <= timedelta(days=7):
+            return "LAST SESSION", age
+
+        return "STALE", age
+
+    if session == "AFTER-HOURS":
+        local_candle_date = latest_time.astimezone(EASTERN).date()
+
+        if (
+            local_candle_date == now.astimezone(EASTERN).date()
+            and age <= timedelta(minutes=10)
+        ):
+            return "AFTER-HOURS DATA", age
+
+        if age <= timedelta(days=7):
+            return "LAST SESSION", age
+
+        return "STALE", age
+
+    if session == "CLOSED":
+        if age <= timedelta(days=7):
+            return "LAST SESSION", age
+
+        return "STALE", age
+
+    return "UNKNOWN", age
 
 
 def get_stock_data(symbol, market_status):
@@ -58,7 +133,7 @@ def get_stock_data(symbol, market_status):
             f"Not enough candles for {symbol}: {len(df)}"
         )
 
-    latest_time = df.index[-1]
+    latest_time = pd.Timestamp(df.index[-1])
 
     if latest_time.tzinfo is None:
         latest_time = latest_time.tz_localize("UTC")
@@ -71,55 +146,27 @@ def get_stock_data(symbol, market_status):
             f"Future-dated market data rejected for {symbol}."
         )
 
-    age = now - latest_time
-    session = market_status["session"]
+    data_status, age = classify_data(
+        latest_time,
+        now,
+        market_status
+    )
 
-    if session == "REGULAR":
-        max_age = timedelta(minutes=5)
-
-    elif session == "PRE-MARKET":
-        # Previous-session closing data is normal overnight.
-        max_age = timedelta(hours=72)
-
-    elif session == "AFTER-HOURS":
-        max_age = timedelta(hours=3)
-
-    elif session == "CLOSED":
-        max_age = timedelta(days=7)
-
-    else:
+    if data_status in ("INVALID", "UNKNOWN"):
         raise ValueError(
-            "Market status unknown. Data rejected."
+            f"Data quality could not be verified for {symbol}."
         )
 
-    if age > max_age:
+    if data_status == "STALE" and market_status.get("session") == "REGULAR":
         raise ValueError(
             f"Stale market data for {symbol}. "
-            f"Latest candle: {latest_time}. "
-            f"Data age: {age}. "
-            f"Market session: {session}"
+            f"Last candle: {latest_time}."
         )
 
-    # During regular hours, old-session data is never accepted.
-    if session == "REGULAR":
-        last_session_date = market_status.get(
-            "last_session_date"
-        )
-
-        if last_session_date:
-            candle_date = latest_time.astimezone(
-                timezone.utc
-            ).date()
-
-            expected_date = datetime.fromisoformat(
-                str(last_session_date)
-            ).date()
-
-            if candle_date != expected_date:
-                raise ValueError(
-                    f"Data is not from the current trading session "
-                    f"for {symbol}."
-                )
+    df.attrs["data_status"] = data_status
+    df.attrs["candle_age"] = format_age(age)
+    df.attrs["candle_age_seconds"] = int(age.total_seconds())
+    df.attrs["latest_timestamp"] = latest_time.isoformat()
 
     return df
 
@@ -188,8 +235,13 @@ def calculate_indicators(df):
 
 def analyze_stock(symbol, market_status):
     df = get_stock_data(symbol, market_status)
-    df = calculate_indicators(df)
 
+    data_status = df.attrs["data_status"]
+    candle_age = df.attrs["candle_age"]
+    candle_age_seconds = df.attrs["candle_age_seconds"]
+    latest_timestamp = df.attrs["latest_timestamp"]
+
+    df = calculate_indicators(df)
     latest = df.iloc[-1]
 
     bullish_votes = 0
@@ -210,9 +262,18 @@ def analyze_stock(symbol, market_status):
     elif 25 < latest["rsi"] < 50:
         bearish_votes += 1
 
+    volume_average = latest["volume_average"]
+
     volume_confirmed = (
-        pd.notna(latest["volume_average"])
-        and latest["volume"] > latest["volume_average"]
+        pd.notna(volume_average)
+        and volume_average > 0
+        and latest["volume"] > volume_average
+    )
+
+    volume_ratio = (
+        float(latest["volume"] / volume_average)
+        if pd.notna(volume_average) and volume_average > 0
+        else 0.0
     )
 
     agreement = max(
@@ -220,8 +281,12 @@ def analyze_stock(symbol, market_status):
         bearish_votes
     ) * 25
 
-    # No directional signals outside regular market hours.
-    if market_status["session"] != "REGULAR":
+    # A directional signal requires a recent candle,
+    # a regular session, and volume confirmation.
+    if market_status.get("session") != "REGULAR":
+        decision = "NO TRADE"
+
+    elif data_status != "LIVE":
         decision = "NO TRADE"
 
     elif bullish_votes == 3 and volume_confirmed:
@@ -241,17 +306,28 @@ def analyze_stock(symbol, market_status):
         "rsi": float(latest["rsi"]),
         "macd": float(latest["macd"]),
         "volume": int(latest["volume"]),
+        "volume_average": (
+            float(volume_average)
+            if pd.notna(volume_average)
+            else 0.0
+        ),
+        "volume_ratio": volume_ratio,
         "volume_confirmed": bool(volume_confirmed),
         "decision": decision,
         "confidence": int(agreement),
-        "timestamp": str(df.index[-1]),
+        "timestamp": latest_timestamp,
+        "candle_age": candle_age,
+        "candle_age_seconds": candle_age_seconds,
+        "data_status": data_status,
         "market_session": market_status["session"],
     }
 
 
-def scan_watchlist():
+def scan_watchlist(market_status=None):
     results = []
-    market_status = get_market_status()
+
+    if market_status is None:
+        market_status = get_market_status()
 
     for symbol in WATCHLIST:
         try:
@@ -265,7 +341,10 @@ def scan_watchlist():
                 "decision": "UNAVAILABLE",
                 "confidence": 0,
                 "error": str(error),
-                "market_session": market_status["session"],
+                "data_status": "UNAVAILABLE",
+                "market_session": market_status.get(
+                    "session", "UNKNOWN"
+                ),
             })
 
     return results
