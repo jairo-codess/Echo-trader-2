@@ -5,7 +5,7 @@ import pandas as pd
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
-from alpaca.data.enums import DataFeed
+from alpaca.data.enums import DataFeed, Sort
 
 from src.config import ALPACA_API_KEY, ALPACA_SECRET_KEY
 
@@ -26,12 +26,16 @@ def get_market_client():
 def get_stock_data(symbol):
     client = get_market_client()
 
+    end_time = datetime.now(timezone.utc)
+    start_time = end_time - timedelta(days=5)
+
     request = StockBarsRequest(
         symbol_or_symbols=symbol,
         timeframe=TimeFrame.Minute,
-        start=datetime.now(timezone.utc) - timedelta(days=5),
-        end=datetime.now(timezone.utc),
+        start=start_time,
+        end=end_time,
         limit=500,
+        sort=Sort.DESC,
         feed=DataFeed.IEX
     )
 
@@ -44,7 +48,28 @@ def get_stock_data(symbol):
     if isinstance(df.index, pd.MultiIndex):
         df = df.xs(symbol, level="symbol")
 
+    # Put the oldest candle first and newest candle last.
     df = df.sort_index().copy()
+
+    if len(df) < 50:
+        raise ValueError(
+            f"Not enough recent candles for {symbol}: {len(df)}"
+        )
+
+    # Reject data that is too old to use.
+    latest_time = df.index[-1]
+
+    if latest_time.tzinfo is None:
+        latest_time = latest_time.tz_localize("UTC")
+
+    age = datetime.now(timezone.utc) - latest_time
+
+    # Allow extra time for delayed data and market closures.
+    if age > timedelta(hours=24):
+        raise ValueError(
+            f"Stale market data for {symbol}. "
+            f"Latest candle: {latest_time}"
+        )
 
     return df
 
@@ -53,11 +78,13 @@ def calculate_indicators(df):
     df = df.copy()
 
     df["ema_9"] = df["close"].ewm(
-        span=9, adjust=False
+        span=9,
+        adjust=False
     ).mean()
 
     df["ema_21"] = df["close"].ewm(
-        span=21, adjust=False
+        span=21,
+        adjust=False
     ).mean()
 
     delta = df["close"].diff()
@@ -66,29 +93,37 @@ def calculate_indicators(df):
     losses = -delta.clip(upper=0)
 
     avg_gain = gains.ewm(
-        alpha=1/14, adjust=False, min_periods=14
+        alpha=1 / 14,
+        adjust=False,
+        min_periods=14
     ).mean()
 
     avg_loss = losses.ewm(
-        alpha=1/14, adjust=False, min_periods=14
+        alpha=1 / 14,
+        adjust=False,
+        min_periods=14
     ).mean()
 
     rs = avg_gain / avg_loss.replace(0, float("nan"))
+
     df["rsi"] = 100 - (100 / (1 + rs))
     df["rsi"] = df["rsi"].fillna(50)
 
     ema_12 = df["close"].ewm(
-        span=12, adjust=False
+        span=12,
+        adjust=False
     ).mean()
 
     ema_26 = df["close"].ewm(
-        span=26, adjust=False
+        span=26,
+        adjust=False
     ).mean()
 
     df["macd"] = ema_12 - ema_26
 
     df["macd_signal"] = df["macd"].ewm(
-        span=9, adjust=False
+        span=9,
+        adjust=False
     ).mean()
 
     df["volume_average"] = df["volume"].rolling(
@@ -100,10 +135,6 @@ def calculate_indicators(df):
 
 def analyze_stock(symbol):
     df = get_stock_data(symbol)
-
-    if len(df) < 50:
-        raise ValueError("Not enough candles for analysis.")
-
     df = calculate_indicators(df)
 
     latest = df.iloc[-1]
@@ -113,12 +144,12 @@ def analyze_stock(symbol):
 
     if latest["ema_9"] > latest["ema_21"]:
         bullish_votes += 1
-    else:
+    elif latest["ema_9"] < latest["ema_21"]:
         bearish_votes += 1
 
     if latest["macd"] > latest["macd_signal"]:
         bullish_votes += 1
-    else:
+    elif latest["macd"] < latest["macd_signal"]:
         bearish_votes += 1
 
     if 50 < latest["rsi"] < 75:
@@ -131,17 +162,16 @@ def analyze_stock(symbol):
         and latest["volume"] > latest["volume_average"]
     )
 
-    if bullish_votes >= 3 and volume_confirmed:
-        decision = "LONG"
-        confidence = bullish_votes * 25
+    agreement = max(bullish_votes, bearish_votes) * 25
 
-    elif bearish_votes >= 3 and volume_confirmed:
+    if bullish_votes == 3 and volume_confirmed:
+        decision = "LONG"
+
+    elif bearish_votes == 3 and volume_confirmed:
         decision = "SHORT"
-        confidence = bearish_votes * 25
 
     else:
         decision = "NO TRADE"
-        confidence = max(bullish_votes, bearish_votes) * 25
 
     return {
         "symbol": symbol,
@@ -153,7 +183,7 @@ def analyze_stock(symbol):
         "volume": int(latest["volume"]),
         "volume_confirmed": bool(volume_confirmed),
         "decision": decision,
-        "confidence": int(confidence),
+        "confidence": int(agreement),
         "timestamp": str(df.index[-1])
     }
 
@@ -164,10 +194,12 @@ def scan_watchlist():
     for symbol in WATCHLIST:
         try:
             results.append(analyze_stock(symbol))
+
         except Exception as error:
             results.append({
                 "symbol": symbol,
                 "decision": "UNAVAILABLE",
+                "confidence": 0,
                 "error": str(error)
             })
 
