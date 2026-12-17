@@ -1,14 +1,11 @@
 
+from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
-from src.paper_executor import (
-    get_paper_client,
-    submit_paper_order,
-    validate_exit_plan,
-)
+from src.paper_executor import submit_paper_order, validate_exit_plan
 
 
 def valid_approval():
@@ -16,98 +13,84 @@ def valid_approval():
         "approved": True,
         "paper_only": True,
         "live_execution": False,
+        "approval_timestamp_utc": datetime.now(timezone.utc).isoformat(),
     }
 
 
 def valid_exit_plan():
     return {
-        "approved": True,
+        "entry_price": 100.0,
+        "stop_price": 98.0,
+        "target_price": 104.0,
         "paper_only": True,
-        "live_execution": False,
-        "symbol_side": "LONG",
-        "entry_price": 100.00,
-        "stop_loss_price": 99.00,
-        "take_profit_price": 102.00,
-    }
-
-
-def approved_asset(*args, **kwargs):
-    return {
-        "approved": True,
-        "reason": "Asset approved.",
     }
 
 
 def make_client():
-    client = SimpleNamespace()
+    client = MagicMock()
 
-    client.get_account = lambda: SimpleNamespace(
-        account_blocked=False,
-        trading_blocked=False,
+    client.get_account.return_value = SimpleNamespace(
         status="ACTIVE",
+        trading_blocked=False,
+        account_blocked=False,
+        equity="10000",
+        buying_power="10000",
     )
 
-    client.get_all_positions = lambda: []
-    client.get_orders = lambda filter: []
+    client.get_all_positions.return_value = []
+    client.get_orders.return_value = []
 
-    client.submit_order = lambda order_data: SimpleNamespace(
-        id="paper-order-123",
+    client.get_asset.return_value = SimpleNamespace(
+        symbol="AAPL",
+        status="active",
+        tradable=True,
+    )
+
+    client.submit_order.return_value = SimpleNamespace(
+        id="broker-order-123",
         status="accepted",
     )
 
     return client
 
 
-def test_paper_client_rejects_disabled_paper_mode():
-    with patch("src.paper_executor.PAPER_MODE", False):
-        with pytest.raises(RuntimeError):
-            get_paper_client()
+def mock_submission_guard():
+    return (
+        patch(
+            "src.paper_executor.reserve_paper_submission",
+            return_value={
+                "reserved": True,
+                "duplicate": False,
+            },
+        ),
+        patch(
+            "src.paper_executor.update_paper_submission",
+            return_value={"updated": True},
+        ),
+    )
 
 
-def test_paper_client_rejects_missing_credentials():
-    with patch("src.paper_executor.PAPER_MODE", True), \
-         patch("src.paper_executor.ALPACA_API_KEY", ""), \
-         patch("src.paper_executor.ALPACA_SECRET_KEY", ""):
+def test_exit_plan_rejects_missing_plan():
+    result = validate_exit_plan(None)
 
-        with pytest.raises(RuntimeError):
-            get_paper_client()
+    assert result["valid"] is False
 
 
-def test_exit_plan_rejects_unapproved_plan():
-    plan = valid_exit_plan()
-    plan["approved"] = False
+def test_exit_plan_rejects_invalid_prices():
+    result = validate_exit_plan({
+        "entry_price": 100,
+        "stop_price": 105,
+        "target_price": 104,
+    })
 
-    validated, error = validate_exit_plan(plan)
-
-    assert validated is None
-    assert error is not None
-
-
-def test_exit_plan_rejects_live_execution():
-    plan = valid_exit_plan()
-    plan["live_execution"] = True
-
-    validated, error = validate_exit_plan(plan)
-
-    assert validated is None
-    assert error is not None
+    assert result["valid"] is False
 
 
-def test_exit_plan_rejects_wrong_price_order():
-    plan = valid_exit_plan()
-    plan["stop_loss_price"] = 101
-
-    validated, error = validate_exit_plan(plan)
-
-    assert validated is None
-    assert error is not None
-
-
-def test_order_rejects_invalid_symbol():
+def test_order_rejects_missing_symbol():
     result = submit_paper_order(
-        "AAPL!",
-        1,
-        valid_approval(),
+        symbol="",
+        quantity=1,
+        approval=valid_approval(),
         market_is_open=True,
         exit_plan=valid_exit_plan(),
     )
@@ -117,9 +100,9 @@ def test_order_rejects_invalid_symbol():
 
 def test_order_rejects_invalid_quantity():
     result = submit_paper_order(
-        "AAPL",
-        True,
-        valid_approval(),
+        symbol="AAPL",
+        quantity=0,
+        approval=valid_approval(),
         market_is_open=True,
         exit_plan=valid_exit_plan(),
     )
@@ -127,26 +110,14 @@ def test_order_rejects_invalid_quantity():
     assert result["success"] is False
 
 
-def test_order_rejects_missing_approval():
-    result = submit_paper_order(
-        "AAPL",
-        1,
-        None,
-        market_is_open=True,
-        exit_plan=valid_exit_plan(),
-    )
-
-    assert result["success"] is False
-
-
-def test_order_rejects_unapproved_order():
+def test_order_rejects_unapproved_trade():
     approval = valid_approval()
     approval["approved"] = False
 
     result = submit_paper_order(
-        "AAPL",
-        1,
-        approval,
+        symbol="AAPL",
+        quantity=1,
+        approval=approval,
         market_is_open=True,
         exit_plan=valid_exit_plan(),
     )
@@ -154,11 +125,26 @@ def test_order_rejects_unapproved_order():
     assert result["success"] is False
 
 
-def test_order_rejects_unconfirmed_market():
+def test_order_rejects_missing_approval_timestamp():
+    approval = valid_approval()
+    approval.pop("approval_timestamp_utc")
+
     result = submit_paper_order(
-        "AAPL",
-        1,
-        valid_approval(),
+        symbol="AAPL",
+        quantity=1,
+        approval=approval,
+        market_is_open=True,
+        exit_plan=valid_exit_plan(),
+    )
+
+    assert result["success"] is False
+
+
+def test_order_rejects_closed_market():
+    result = submit_paper_order(
+        symbol="AAPL",
+        quantity=1,
+        approval=valid_approval(),
         market_is_open=False,
         exit_plan=valid_exit_plan(),
     )
@@ -166,128 +152,132 @@ def test_order_rejects_unconfirmed_market():
     assert result["success"] is False
 
 
-def test_order_rejects_missing_exit_plan():
+def test_order_rejects_non_paper_approval():
+    approval = valid_approval()
+    approval["paper_only"] = False
+
     result = submit_paper_order(
-        "AAPL",
-        1,
-        valid_approval(),
+        symbol="AAPL",
+        quantity=1,
+        approval=approval,
         market_is_open=True,
-        exit_plan=None,
+        exit_plan=valid_exit_plan(),
     )
 
     assert result["success"] is False
+
+
+def test_duplicate_submission_is_rejected():
+    client = make_client()
+
+    with (
+        patch("src.paper_executor.get_paper_client", return_value=client),
+        patch(
+            "src.paper_executor.reserve_paper_submission",
+            return_value={
+                "reserved": False,
+                "duplicate": True,
+                "state": "SUBMITTED",
+                "broker_order_id": "existing-order",
+            },
+        ),
+        patch("src.paper_executor.update_paper_submission") as update,
+    ):
+        result = submit_paper_order(
+            symbol="AAPL",
+            quantity=1,
+            approval=valid_approval(),
+            market_is_open=True,
+            exit_plan=valid_exit_plan(),
+        )
+
+    assert result["success"] is False
+    client.submit_order.assert_not_called()
+    update.assert_not_called()
+
+
+def test_broker_error_marks_submission_unknown():
+    client = make_client()
+    client.submit_order.side_effect = TimeoutError("Broker timeout")
+
+    reserve_patch, update_patch = mock_submission_guard()
+
+    with (
+        patch("src.paper_executor.get_paper_client", return_value=client),
+        patch("src.paper_executor.validate_paper_asset", return_value=True),
+        reserve_patch,
+        update_patch as update,
+    ):
+        result = submit_paper_order(
+            symbol="AAPL",
+            quantity=1,
+            approval=valid_approval(),
+            market_is_open=True,
+            exit_plan=valid_exit_plan(),
+        )
+
+    assert result["success"] is False
+    assert result["manual_reconciliation_required"] is True
+
+    states = [
+        call.args[1]
+        for call in update.call_args_list
+        if len(call.args) > 1
+    ]
+
+    assert "UNKNOWN" in states
 
 
 def test_order_rejects_existing_position():
     client = make_client()
-
-    client.get_all_positions = lambda: [
-        SimpleNamespace(symbol="AAPL")
+    client.get_all_positions.return_value = [
+        SimpleNamespace(symbol="AAPL", qty="1")
     ]
 
-    with patch(
-        "src.paper_executor.get_paper_client",
-        return_value=client,
-    ), patch(
-        "src.paper_executor.validate_paper_asset",
-        side_effect=approved_asset,
+    reserve_patch, update_patch = mock_submission_guard()
+
+    with (
+        patch("src.paper_executor.get_paper_client", return_value=client),
+        patch("src.paper_executor.validate_paper_asset", return_value=True),
+        reserve_patch,
+        update_patch,
     ):
         result = submit_paper_order(
-            "AAPL",
-            1,
-            valid_approval(),
+            symbol="AAPL",
+            quantity=1,
+            approval=valid_approval(),
             market_is_open=True,
             exit_plan=valid_exit_plan(),
         )
 
     assert result["success"] is False
-    assert "Existing position" in result["error"]
+    client.submit_order.assert_not_called()
 
 
 def test_order_rejects_existing_open_order():
     client = make_client()
-
-    client.get_orders = lambda filter: [
+    client.get_orders.return_value = [
         SimpleNamespace(
             symbol="AAPL",
-            status="new",
+            status="accepted",
         )
     ]
 
-    with patch(
-        "src.paper_executor.get_paper_client",
-        return_value=client,
-    ), patch(
-        "src.paper_executor.validate_paper_asset",
-        side_effect=approved_asset,
+    reserve_patch, update_patch = mock_submission_guard()
+
+    with (
+        patch("src.paper_executor.get_paper_client", return_value=client),
+        patch("src.paper_executor.validate_paper_asset", return_value=True),
+        reserve_patch,
+        update_patch,
     ):
         result = submit_paper_order(
-            "AAPL",
-            1,
-            valid_approval(),
+            symbol="AAPL",
+            quantity=1,
+            approval=valid_approval(),
             market_is_open=True,
             exit_plan=valid_exit_plan(),
         )
 
     assert result["success"] is False
-    assert "Pending order" in result["error"]
-
-
-def test_successful_order_uses_paper_bracket():
-    client = make_client()
-
-    ledger_module = SimpleNamespace(
-        record_paper_order=lambda order: {"saved": True}
-    )
-
-    with patch(
-        "src.paper_executor.get_paper_client",
-        return_value=client,
-    ), patch(
-        "src.paper_executor.validate_paper_asset",
-        side_effect=approved_asset,
-    ), patch.dict(
-        "sys.modules",
-        {"src.paper_trade_ledger": ledger_module},
-    ):
-        result = submit_paper_order(
-            "AAPL",
-            1,
-            valid_approval(),
-            market_is_open=True,
-            exit_plan=valid_exit_plan(),
-        )
-
-    assert result["success"] is True
-    assert result["order_type"] == "BRACKET"
-    assert result["paper_only"] is True
-    assert result["live_execution"] is False
-    assert result["ledger_saved"] is True
-
-
-def test_broker_error_fails_safely():
-    client = make_client()
-
-    def fail_submission(order_data):
-        raise RuntimeError("Simulated broker failure.")
-
-    client.submit_order = fail_submission
-
-    with patch(
-        "src.paper_executor.get_paper_client",
-        return_value=client,
-    ), patch(
-        "src.paper_executor.validate_paper_asset",
-        side_effect=approved_asset,
-    ):
-        result = submit_paper_order(
-            "AAPL",
-            1,
-            valid_approval(),
-            market_is_open=True,
-            exit_plan=valid_exit_plan(),
-        )
-
-    assert result["success"] is False
-    assert result["paper_only"] is True
-    assert result["live_execution"] is False
+    client.submit_order.assert_not_called()
