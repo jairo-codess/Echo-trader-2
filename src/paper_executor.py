@@ -21,6 +21,7 @@ from src.config import (
     ALPACA_API_KEY,
     ALPACA_SECRET_KEY,
 )
+from src.paper_asset_guard import validate_paper_asset
 
 
 def _valid_number(value):
@@ -193,6 +194,17 @@ def submit_paper_order(
     try:
         client = get_paper_client()
 
+        asset_check = validate_paper_asset(
+            client,
+            symbol,
+            quantity,
+        )
+
+        if asset_check.get("approved") is not True:
+            raise RuntimeError(
+                asset_check.get("reason", "Asset validation failed.")
+            )
+
         check_paper_account(client)
         check_existing_exposure(client, symbol)
 
@@ -203,10 +215,14 @@ def submit_paper_order(
             time_in_force=TimeInForce.DAY,
             order_class=OrderClass.BRACKET,
             take_profit=TakeProfitRequest(
-                limit_price=validated_plan["take_profit_price"],
+                limit_price=round(
+                    validated_plan["take_profit_price"], 2
+                ),
             ),
             stop_loss=StopLossRequest(
-                stop_price=validated_plan["stop_loss_price"],
+                stop_price=round(
+                    validated_plan["stop_loss_price"], 2
+                ),
             ),
             client_order_id=(
                 f"ECHO-{symbol}-{uuid.uuid4().hex[:16]}"
@@ -240,8 +256,6 @@ def submit_paper_order(
         "ledger_saved": False,
     }
 
-    # Record the broker-confirmed submission.
-    # Never retry an order because ledger recording failed.
     try:
         from src.paper_trade_ledger import record_paper_order
 
