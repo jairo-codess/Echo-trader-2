@@ -149,7 +149,7 @@ def submit_paper_order(
         check_paper_account(client)
         check_existing_exposure(client, symbol)
 
-        order = MarketOrderRequest(
+        order_request = MarketOrderRequest(
             symbol=symbol,
             qty=quantity,
             side=OrderSide.BUY,
@@ -160,18 +160,8 @@ def submit_paper_order(
         )
 
         submitted = client.submit_order(
-            order_data=order
+            order_data=order_request
         )
-
-        return {
-            "success": True,
-            "symbol": symbol,
-            "quantity": quantity,
-            "order_id": str(submitted.id),
-            "order_status": str(submitted.status),
-            "paper_only": True,
-            "live_execution": False,
-        }
 
     except Exception as exc:
         return {
@@ -180,3 +170,37 @@ def submit_paper_order(
             "paper_only": True,
             "live_execution": False,
         }
+
+    result = {
+        "success": True,
+        "symbol": symbol,
+        "quantity": quantity,
+        "side": "BUY",
+        "order_id": str(submitted.id),
+        "order_status": str(submitted.status),
+        "paper_only": True,
+        "live_execution": False,
+        "ledger_saved": False,
+    }
+
+    # Record the broker-confirmed submission.
+    # A ledger failure must never cause an order retry.
+    try:
+        from src.paper_trade_ledger import record_paper_order
+
+        ledger_result = record_paper_order(result)
+
+        result["ledger_saved"] = (
+            isinstance(ledger_result, dict)
+            and ledger_result.get("saved") is True
+        )
+
+        if not result["ledger_saved"]:
+            result["ledger_warning"] = (
+                "Order submitted, but ledger confirmation failed."
+            )
+
+    except Exception as exc:
+        result["ledger_warning"] = str(exc)
+
+    return result
