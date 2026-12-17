@@ -1,5 +1,4 @@
 
-import math
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -33,7 +32,6 @@ def get_daily_lock_status():
     try:
         with get_connection() as conn:
             _ensure_table(conn)
-
             row = conn.execute(
                 """
                 SELECT locked, reason, locked_at
@@ -46,24 +44,32 @@ def get_daily_lock_status():
         if row is None:
             return {
                 "success": True,
+                "approved": True,
                 "locked": False,
                 "trading_date": trading_date,
+                "live_execution": False,
             }
+
+        locked = bool(row[0])
 
         return {
             "success": True,
-            "locked": bool(row[0]),
+            "approved": not locked,
+            "locked": locked,
             "reason": row[1],
             "locked_at": row[2],
             "trading_date": trading_date,
+            "live_execution": False,
         }
 
     except Exception as exc:
         return {
             "success": False,
+            "approved": False,
             "locked": True,
             "reason": f"Lock status unavailable: {exc}",
             "trading_date": trading_date,
+            "live_execution": False,
         }
 
 
@@ -74,7 +80,6 @@ def activate_daily_lock(reason):
     try:
         with get_connection() as conn:
             _ensure_table(conn)
-
             conn.execute(
                 """
                 INSERT INTO paper_daily_locks
@@ -86,11 +91,7 @@ def activate_daily_lock(reason):
                     reason = excluded.reason,
                     locked_at = excluded.locked_at
                 """,
-                (
-                    trading_date,
-                    str(reason),
-                    locked_at,
-                ),
+                (trading_date, str(reason), locked_at),
             )
 
         return {
@@ -100,7 +101,6 @@ def activate_daily_lock(reason):
             "reason": str(reason),
             "locked_at": locked_at,
             "trading_date": trading_date,
-            "paper_only": True,
             "live_execution": False,
         }
 
@@ -111,7 +111,6 @@ def activate_daily_lock(reason):
             "locked": True,
             "reason": f"Could not save daily lock: {exc}",
             "trading_date": trading_date,
-            "paper_only": True,
             "live_execution": False,
         }
 
@@ -121,34 +120,27 @@ def enforce_daily_loss_lock(
     current_equity,
 ):
     try:
-        if (
-            isinstance(starting_equity, bool)
-            or isinstance(current_equity, bool)
-        ):
+        if isinstance(starting_equity, bool) or isinstance(current_equity, bool):
             raise ValueError("Boolean equity values are invalid.")
 
         starting = float(starting_equity)
         current = float(current_equity)
 
         if (
-            not math.isfinite(starting)
-            or not math.isfinite(current)
-            or starting <= 0
+            starting <= 0
             or current < 0
+            or not float("-inf") < starting < float("inf")
+            or not float("-inf") < current < float("inf")
         ):
             raise ValueError("Invalid equity values.")
 
         existing = get_daily_lock_status()
 
-        if not isinstance(existing, dict):
-            raise ValueError("Invalid daily lock response.")
-
-        if existing.get("success") is False:
+        if existing.get("success", True) is not True:
             return {
                 **existing,
                 "approved": False,
                 "locked": True,
-                "paper_only": True,
                 "live_execution": False,
             }
 
@@ -156,7 +148,7 @@ def enforce_daily_loss_lock(
             return {
                 **existing,
                 "approved": False,
-                "paper_only": True,
+                "locked": True,
                 "live_execution": False,
             }
 
@@ -166,10 +158,16 @@ def enforce_daily_loss_lock(
         )
 
         if loss_percent >= MAX_DAILY_LOSS_PERCENT:
-            return activate_daily_lock(
-                "Daily loss limit reached: "
-                f"{loss_percent:.2%}"
+            result = activate_daily_lock(
+                f"Daily loss limit reached: {loss_percent:.2%}"
             )
+            return {
+                **result,
+                "approved": False,
+                "locked": True,
+                "loss_percent": loss_percent,
+                "live_execution": False,
+            }
 
         return {
             "success": True,
