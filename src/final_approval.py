@@ -1,8 +1,10 @@
 
-# src/final_approval.py
-# Commit: Combine ECHO final safety checks
+from datetime import datetime, timezone
 
 from src.central_safety_gate import evaluate_safety_gate
+
+
+APPROVAL_MAX_AGE_SECONDS = 60
 
 
 def evaluate_final_approval(
@@ -16,11 +18,13 @@ def evaluate_final_approval(
     protective_stop_report,
 ):
     """
-    Combines ECHO's safety checks into one final approval.
+    Combines ECHO safety checks into one final approval.
 
-    This is an approval decision only.
+    This function only evaluates safety.
     It never submits, modifies, or cancels orders.
     """
+
+    approval_time = datetime.now(timezone.utc)
 
     gate = evaluate_safety_gate(
         paper_mode=paper_mode,
@@ -32,37 +36,56 @@ def evaluate_final_approval(
         account_risk=account_risk,
     )
 
+    if not isinstance(gate, dict):
+        return {
+            "approved": False,
+            "status": "BLOCKED",
+            "rejection_reasons": [
+                "Safety gate returned an invalid response."
+            ],
+            "approval_timestamp_utc": approval_time.isoformat(),
+            "approval_max_age_seconds": APPROVAL_MAX_AGE_SECONDS,
+            "order_execution": False,
+        }
+
     protective_ok = (
         isinstance(protective_stop_report, dict)
         and protective_stop_report.get("approved") is True
     )
 
-    all_approved = gate["approved"] and protective_ok
+    gate_approved = gate.get("approved") is True
+    all_approved = gate_approved and protective_ok
 
-    reasons = list(gate["rejection_reasons"])
+    reasons = list(gate.get("rejection_reasons", []))
 
     if not protective_ok:
         reasons.append(
             "Protective stop verification failed or is unavailable."
         )
 
+    checks = list(gate.get("checks", []))
+
+    checks.append({
+        "name": "Protective stop verification",
+        "passed": protective_ok,
+        "reason": (
+            "Protective stop verification passed."
+            if protective_ok
+            else "Protective stop verification failed or is unavailable."
+        ),
+    })
+
     return {
         "approved": all_approved,
         "status": "APPROVED" if all_approved else "BLOCKED",
         "checks_passed": (
-            gate["checks_passed"] + int(protective_ok)
+            gate.get("checks_passed", 0) + int(protective_ok)
         ),
-        "checks_total": gate["checks_total"] + 1,
+        "checks_total": gate.get("checks_total", 0) + 1,
         "rejection_reasons": reasons,
-        "checks": gate["checks"] + [{
-            "name": "Protective stop verification",
-            "passed": protective_ok,
-            "reason": (
-                "Protective stop verification passed."
-                if protective_ok
-                else "Protective stop verification failed or is unavailable."
-            ),
-        }],
-        "timestamp": gate["timestamp"],
+        "checks": checks,
+        "timestamp": gate.get("timestamp"),
+        "approval_timestamp_utc": approval_time.isoformat(),
+        "approval_max_age_seconds": APPROVAL_MAX_AGE_SECONDS,
         "order_execution": False,
     }
