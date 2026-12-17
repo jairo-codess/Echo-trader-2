@@ -1128,3 +1128,152 @@ st.caption(
     "ECHO 3.0 | Dashboard refreshed: "
     + datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 )
+# ==========================================
+# ECHO 4.0 — HISTORICAL BACKTESTING
+# ==========================================
+
+import streamlit as st
+
+from src.backtest_runner import run_watchlist_backtest
+
+
+st.divider()
+st.header("ECHO 4.0 — Historical Backtesting")
+
+st.caption(
+    "Historical market simulation only. "
+    "No live orders are placed."
+)
+
+col1, col2 = st.columns(2)
+
+with col1:
+    backtest_days = st.selectbox(
+        "Historical period",
+        [90, 180, 365, 730],
+        index=2,
+        key="echo_backtest_days",
+    )
+
+with col2:
+    backtest_timeframe = st.selectbox(
+        "Candle timeframe",
+        ["1Day", "1Hour", "15Min"],
+        index=0,
+        key="echo_backtest_timeframe",
+    )
+
+if st.button(
+    "RUN HISTORICAL BACKTEST",
+    type="primary",
+    use_container_width=True,
+    key="echo_run_backtest",
+):
+    with st.spinner("ECHO is testing historical market data..."):
+        try:
+            result = run_watchlist_backtest(
+                days=backtest_days,
+                timeframe=backtest_timeframe,
+            )
+
+            st.session_state["echo_backtest_result"] = result
+
+        except Exception as exc:
+            st.error(f"Backtest failed: {exc}")
+
+result = st.session_state.get("echo_backtest_result")
+
+if result:
+    st.subheader("Backtest Results")
+
+    st.write(
+        f"Status: {result.get('status', 'UNKNOWN')}"
+    )
+
+    st.write(
+        f"Symbols tested: "
+        f"{result.get('symbols_tested', 0)} / "
+        f"{result.get('symbols_requested', 0)}"
+    )
+
+    aggregate = result.get("aggregate", {})
+
+    c1, c2, c3, c4 = st.columns(4)
+
+    c1.metric(
+        "Total Trades",
+        aggregate.get("total_trades", 0),
+    )
+
+    c2.metric(
+        "Win Rate",
+        f"{aggregate.get('win_rate', 0):.1f}%",
+    )
+
+    c3.metric(
+        "Net Profit Sum",
+        f"${aggregate.get('net_profit_sum', 0):,.2f}",
+    )
+
+    c4.metric(
+        "Profit Factor",
+        (
+            f"{aggregate['profit_factor']:.2f}"
+            if aggregate.get("profit_factor") is not None
+            else "N/A"
+        ),
+    )
+
+    st.write(
+        "Average Return:",
+        f"{aggregate.get('average_return_percent', 0):.2f}%",
+    )
+
+    st.write(
+        "Worst Single-Symbol Drawdown:",
+        f"{aggregate.get('worst_single_symbol_drawdown', 0):.2f}%",
+    )
+
+    st.caption(aggregate.get("note", ""))
+
+    st.divider()
+    st.subheader("Individual Stock Results")
+
+    for symbol, data in result.get("results", {}).items():
+        with st.expander(symbol):
+            if data.get("status") != "SUCCESS":
+                st.error(data.get("error", "Backtest unavailable."))
+                continue
+
+            metrics = data.get("metrics", {})
+
+            st.write(
+                f"Historical bars: {data.get('bar_count', 0)}"
+            )
+
+            st.metric(
+                "Net Profit",
+                f"${metrics.get('net_profit', 0):,.2f}",
+            )
+
+            st.write(
+                f"Return: {metrics.get('return_percent', 0):.2f}%"
+            )
+
+            st.write(
+                f"Win Rate: {metrics.get('win_rate', 0):.2f}%"
+            )
+
+            st.write(
+                f"Max Drawdown: "
+                f"{metrics.get('max_drawdown_percent', 0):.2f}%"
+            )
+
+            st.write(
+                f"Trades: {metrics.get('total_trades', 0)}"
+            )
+
+st.caption(
+    "ECHO BACKTESTING: SIMULATION ONLY — "
+    "Historical performance does not guarantee future results."
+)
