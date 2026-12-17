@@ -15,8 +15,10 @@ def _number(value):
 
     try:
         result = float(value)
+
         if math.isfinite(result) and result > 0:
             return result
+
     except (TypeError, ValueError):
         pass
 
@@ -27,92 +29,105 @@ def _normalize(value):
     return str(value or "").lower().split(".")[-1]
 
 
+def _failure(status, reason, **extra):
+    return {
+        "approved": False,
+        "protection_verified": False,
+        "status": status,
+        "reason": reason,
+        "paper_only": True,
+        "live_execution": False,
+        "automatic_order_changes": False,
+        **extra,
+    }
+
+
 def inspect_filled_paper_order(order_id):
     if not order_id:
-        return {
-            "approved": False,
-            "protection_verified": False,
-            "status": "BLOCKED",
-            "reason": "Missing order ID.",
-            "paper_only": True,
-            "live_execution": False,
-        }
+        return _failure(
+            "BLOCKED",
+            "Missing order ID.",
+        )
 
     try:
         client = get_paper_client()
         order = client.get_order_by_id(str(order_id))
 
-        status = _normalize(getattr(order, "status", ""))
+        status = _normalize(
+            getattr(order, "status", "")
+        )
 
         if status != "filled":
-            return {
-                "approved": False,
-                "protection_verified": False,
-                "status": "NOT_FILLED",
-                "broker_status": status,
-                "reason": "Order is not fully filled.",
-                "paper_only": True,
-                "live_execution": False,
-            }
+            return _failure(
+                "NOT_FILLED",
+                "Order is not fully filled.",
+                broker_status=status,
+            )
 
         filled_quantity = _number(
             getattr(order, "filled_qty", None)
         )
+
         fill_price = _number(
             getattr(order, "filled_avg_price", None)
         )
 
         if filled_quantity is None or fill_price is None:
-            return {
-                "approved": False,
-                "protection_verified": False,
-                "status": "INVALID_FILL",
-                "reason": "Broker fill quantity or average price is missing.",
-                "paper_only": True,
-                "live_execution": False,
-            }
+            return _failure(
+                "INVALID_FILL",
+                "Broker fill quantity or average price is missing.",
+            )
 
         expected_stop = round(
             fill_price * (1 - STOP_PERCENT), 2
         )
+
         expected_target = round(
             fill_price * (1 + TARGET_PERCENT), 2
         )
 
-        legs = list(getattr(order, "legs", None) or [])
+        legs = list(
+            getattr(order, "legs", None) or []
+        )
 
         stop_price = None
         target_price = None
+        stop_side_valid = False
+        target_side_valid = False
 
         for leg in legs:
             order_type = _normalize(
                 getattr(leg, "type", "")
             )
+
             side = _normalize(
                 getattr(leg, "side", "")
             )
-
-            if side != "sell":
-                continue
 
             if "stop" in order_type:
                 stop_price = _number(
                     getattr(leg, "stop_price", None)
                 )
+                stop_side_valid = side == "sell"
 
             elif "limit" in order_type:
                 target_price = _number(
                     getattr(leg, "limit_price", None)
                 )
+                target_side_valid = side == "sell"
 
         stop_matches = (
-            stop_price is not None
-            and abs(stop_price - expected_stop) <= PRICE_TOLERANCE
+            stop_side_valid
+            and stop_price is not None
+            and abs(stop_price - expected_stop)
+            <= PRICE_TOLERANCE
         )
 
         target_matches = (
-            target_price is not None
-            and abs(target_price - expected_target) <= PRICE_TOLERANCE
+            target_side_valid
+            and target_price is not None
+            and abs(target_price - expected_target)
+            <= PRICE_TOLERANCE
         )
 
         protection_verified = (
@@ -128,6 +143,11 @@ def inspect_filled_paper_order(order_id):
                 "PROTECTION_VERIFIED"
                 if protection_verified
                 else "PROTECTION_REVIEW_REQUIRED"
+            ),
+            "reason": (
+                "Protective prices verified."
+                if protection_verified
+                else "Protective orders failed verification."
             ),
             "order_id": str(order_id),
             "filled_quantity": filled_quantity,
@@ -145,11 +165,7 @@ def inspect_filled_paper_order(order_id):
         }
 
     except Exception as exc:
-        return {
-            "approved": False,
-            "protection_verified": False,
-            "status": "INSPECTION_FAILED",
-            "reason": str(exc),
-            "paper_only": True,
-            "live_execution": False,
-        }
+        return _failure(
+            "INSPECTION_FAILED",
+            str(exc),
+        )
