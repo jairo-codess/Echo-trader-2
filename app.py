@@ -31,7 +31,7 @@ from src.safety_dashboard import render_safety_dashboard
 from src.safety_logger import record_safety_event
 from src.safety_history import get_safety_history_summary
 from src.paper_dashboard import render_paper_dashboard
-
+from src.paper_system_check import run_paper_system_check
 # --------------------------------------------------
 # PAGE
 # --------------------------------------------------
@@ -1284,3 +1284,28 @@ with st.expander(
     expanded=False,
 ):
     render_paper_dashboard()
+st.divider()
+st.header("PAPER SYSTEM READINESS")
+
+if st.button("RUN PAPER SYSTEM CHECK"):
+    readiness = run_paper_system_check()
+
+    st.metric(
+        "Checks Passed",
+        readiness["checks_passed"],
+    )
+
+    st.metric(
+        "Checks Failed",
+        readiness["checks_failed"],
+    )
+
+    for check in readiness["checks"]:
+        if check["passed"]:
+            st.success(
+                f'{check["name"]}: {check["details"]}'
+            )
+        else:
+            st.error(
+                f'{check["name"]}: {check["details"]}'
+            )
