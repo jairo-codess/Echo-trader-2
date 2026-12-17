@@ -31,27 +31,31 @@ def valid_exit_plan():
     }
 
 
+def approved_asset(*args, **kwargs):
+    return {
+        "approved": True,
+        "reason": "Asset approved.",
+    }
+
+
 def make_client():
     client = SimpleNamespace()
+
     client.get_account = lambda: SimpleNamespace(
         account_blocked=False,
         trading_blocked=False,
         status="ACTIVE",
     )
+
     client.get_all_positions = lambda: []
     client.get_orders = lambda filter: []
+
     client.submit_order = lambda order_data: SimpleNamespace(
         id="paper-order-123",
         status="accepted",
     )
+
     return client
-
-
-def approved_asset():
-    return {
-        "approved": True,
-        "reason": "Asset approved.",
-    }
 
 
 def test_paper_client_rejects_disabled_paper_mode():
@@ -64,6 +68,7 @@ def test_paper_client_rejects_missing_credentials():
     with patch("src.paper_executor.PAPER_MODE", True), \
          patch("src.paper_executor.ALPACA_API_KEY", ""), \
          patch("src.paper_executor.ALPACA_SECRET_KEY", ""):
+
         with pytest.raises(RuntimeError):
             get_paper_client()
 
@@ -175,6 +180,7 @@ def test_order_rejects_missing_exit_plan():
 
 def test_order_rejects_existing_position():
     client = make_client()
+
     client.get_all_positions = lambda: [
         SimpleNamespace(symbol="AAPL")
     ]
@@ -200,6 +206,7 @@ def test_order_rejects_existing_position():
 
 def test_order_rejects_existing_open_order():
     client = make_client()
+
     client.get_orders = lambda filter: [
         SimpleNamespace(
             symbol="AAPL",
@@ -229,16 +236,19 @@ def test_order_rejects_existing_open_order():
 def test_successful_order_uses_paper_bracket():
     client = make_client()
 
+    ledger_module = SimpleNamespace(
+        record_paper_order=lambda order: {"saved": True}
+    )
+
     with patch(
         "src.paper_executor.get_paper_client",
         return_value=client,
     ), patch(
         "src.paper_executor.validate_paper_asset",
         side_effect=approved_asset,
-    ), patch(
-        "src.paper_trade_ledger.record_paper_order",
-        return_value={"saved": True},
-        create=True,
+    ), patch.dict(
+        "sys.modules",
+        {"src.paper_trade_ledger": ledger_module},
     ):
         result = submit_paper_order(
             "AAPL",
@@ -252,6 +262,7 @@ def test_successful_order_uses_paper_bracket():
     assert result["order_type"] == "BRACKET"
     assert result["paper_only"] is True
     assert result["live_execution"] is False
+    assert result["ledger_saved"] is True
 
 
 def test_broker_error_fails_safely():
