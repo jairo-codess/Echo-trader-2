@@ -3,13 +3,13 @@ from datetime import datetime, timezone
 
 from src.paper_executor import get_paper_client
 from src.paper_trade_ledger import get_paper_trades_today
+from src.paper_daily_baseline import get_or_create_daily_baseline
 
 
 def get_paper_account_state():
     """
-    Read-only account snapshot for ECHO paper preflight.
-    Uses Alpaca's previous-close equity as the daily
-    reference until an intraday baseline is persisted.
+    Read-only Alpaca paper account snapshot.
+    Uses a persistent daily equity baseline.
     """
 
     try:
@@ -24,10 +24,24 @@ def get_paper_account_state():
 
         equity = float(account.equity)
         buying_power = float(account.buying_power)
-        daily_reference = float(account.last_equity)
 
-        if min(equity, buying_power, daily_reference) <= 0:
+        if equity <= 0 or buying_power < 0:
             raise ValueError("Invalid account values.")
+
+        baseline = get_or_create_daily_baseline(equity)
+
+        if baseline.get("success") is not True:
+            raise RuntimeError(
+                "Daily equity baseline unavailable: "
+                + baseline.get("error", "Unknown error")
+            )
+
+        starting_equity = float(
+            baseline["starting_equity"]
+        )
+
+        if starting_equity <= 0:
+            raise ValueError("Invalid daily starting equity.")
 
         trades_today = get_paper_trades_today()
 
@@ -39,15 +53,26 @@ def get_paper_account_state():
         if trades_today < 0:
             raise ValueError("Negative daily trade count.")
 
+        daily_change = equity - starting_equity
+
+        daily_change_percent = (
+            daily_change / starting_equity
+        ) * 100
+
         return {
             "success": True,
             "paper_only": True,
             "equity": equity,
             "buying_power": buying_power,
-            "daily_start_equity": daily_reference,
-            "daily_reference_type": "previous_close_equity",
+            "daily_start_equity": starting_equity,
             "current_equity": equity,
+            "daily_change": daily_change,
+            "daily_change_percent": daily_change_percent,
             "trades_today": trades_today,
+            "baseline_created_today": baseline[
+                "created_today"
+            ],
+            "trading_date": baseline["trading_date"],
             "captured_at": datetime.now(
                 timezone.utc
             ).isoformat(),
