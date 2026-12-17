@@ -1,6 +1,6 @@
 
+import hashlib
 import math
-import uuid
 
 from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import (
@@ -22,6 +22,10 @@ from src.config import (
     ALPACA_SECRET_KEY,
 )
 from src.paper_asset_guard import validate_paper_asset
+from src.paper_trade_ledger import (
+    reserve_paper_submission,
+    update_paper_submission,
+)
 
 
 def _valid_number(value):
@@ -36,6 +40,45 @@ def _valid_number(value):
         pass
 
     return None
+
+
+def _submission_id(symbol, quantity, approval, exit_plan):
+    approval_timestamp = str(
+        approval.get("approval_timestamp_utc", "")
+    ).strip()
+
+    if not approval_timestamp:
+        raise ValueError("Approval timestamp is required for duplicate protection.")
+
+    identity = "|".join([
+        symbol,
+        str(quantity),
+        approval_timestamp,
+        str(exit_plan["entry_price"]),
+        str(exit_plan["stop_loss_price"]),
+        str(exit_plan["take_profit_price"]),
+    ])
+
+    digest = hashlib.sha256(
+        identity.encode("utf-8")
+    ).hexdigest()[:24]
+
+    return f"ECHO-{symbol}-{digest}"
+
+
+def _update_submission(client_order_id, state, broker_order_id=None, error=None):
+    try:
+        return update_paper_submission(
+            client_order_id=client_order_id,
+            state=state,
+            broker_order_id=broker_order_id,
+            error=error,
+        )
+    except Exception as exc:
+        return {
+            "updated": False,
+            "error": str(exc),
+        }
 
 
 def get_paper_client():
@@ -144,6 +187,7 @@ def submit_paper_order(
             "success": False,
             "error": "Invalid stock symbol.",
             "paper_only": True,
+            "live_execution": False,
         }
 
     if quantity is None:
@@ -151,6 +195,7 @@ def submit_paper_order(
             "success": False,
             "error": "Invalid quantity.",
             "paper_only": True,
+            "live_execution": False,
         }
 
     if PAPER_MODE is not True:
@@ -158,6 +203,7 @@ def submit_paper_order(
             "success": False,
             "error": "Paper mode is disabled.",
             "paper_only": True,
+            "live_execution": False,
         }
 
     if not isinstance(approval, dict):
@@ -165,6 +211,7 @@ def submit_paper_order(
             "success": False,
             "error": "Missing final approval.",
             "paper_only": True,
+            "live_execution": False,
         }
 
     if approval.get("approved") is not True:
@@ -172,6 +219,7 @@ def submit_paper_order(
             "success": False,
             "error": "Final safety gate rejected order.",
             "paper_only": True,
+            "live_execution": False,
         }
 
     if market_is_open is not True:
@@ -179,6 +227,7 @@ def submit_paper_order(
             "success": False,
             "error": "Market session not confirmed.",
             "paper_only": True,
+            "live_execution": False,
         }
 
     validated_plan, plan_error = validate_exit_plan(exit_plan)
@@ -192,6 +241,44 @@ def submit_paper_order(
         }
 
     try:
+        client_order_id = _submission_id(
+            symbol,
+            quantity,
+            approval,
+            validated_plan,
+        )
+    except Exception as exc:
+        return {
+            "success": False,
+            "error": str(exc),
+            "paper_only": True,
+            "live_execution": False,
+        }
+
+    # Reserve this exact trade before contacting the broker.
+    reservation = reserve_paper_submission(
+        client_order_id=client_order_id,
+        symbol=symbol,
+        side="BUY",
+        quantity=quantity,
+    )
+
+    if reservation.get("reserved") is not True:
+        return {
+            "success": False,
+            "error": reservation.get(
+                "reason",
+                "Submission reservation failed.",
+            ),
+            "duplicate": reservation.get("duplicate", False),
+            "submission_state": reservation.get("state"),
+            "client_order_id": client_order_id,
+            "paper_only": True,
+            "live_execution": False,
+        }
+
+    # All failures before the broker submission are safely rejected.
+    try:
         client = get_paper_client()
 
         asset_check = validate_paper_asset(
@@ -202,7 +289,10 @@ def submit_paper_order(
 
         if asset_check.get("approved") is not True:
             raise RuntimeError(
-                asset_check.get("reason", "Asset validation failed.")
+                asset_check.get(
+                    "reason",
+                    "Asset validation failed.",
+                )
             )
 
         check_paper_account(client)
@@ -216,45 +306,114 @@ def submit_paper_order(
             order_class=OrderClass.BRACKET,
             take_profit=TakeProfitRequest(
                 limit_price=round(
-                    validated_plan["take_profit_price"], 2
-                ),
+                    validated_plan["take_profit_price"],
+                    2,
+                )
             ),
             stop_loss=StopLossRequest(
                 stop_price=round(
-                    validated_plan["stop_loss_price"], 2
-                ),
+                    validated_plan["stop_loss_price"],
+                    2,
+                )
             ),
-            client_order_id=(
-                f"ECHO-{symbol}-{uuid.uuid4().hex[:16]}"
-            ),
+            client_order_id=client_order_id,
         )
 
+    except Exception as exc:
+        _update_submission(
+            client_order_id,
+            "REJECTED",
+            error=str(exc),
+        )
+
+        return {
+            "success": False,
+            "error": str(exc),
+            "client_order_id": client_order_id,
+            "submission_state": "REJECTED",
+            "paper_only": True,
+            "live_execution": False,
+        }
+
+    # A broker exception can mean the order was received but the
+    # response was lost. Never automatically retry an unknown result.
+    try:
         submitted = client.submit_order(
             order_data=order_request
         )
 
     except Exception as exc:
+        _update_submission(
+            client_order_id,
+            "UNKNOWN",
+            error=str(exc),
+        )
+
         return {
             "success": False,
-            "error": str(exc),
+            "error": (
+                "Broker submission result is unknown. "
+                "Do not retry until the broker order is reconciled. "
+                f"Details: {exc}"
+            ),
+            "client_order_id": client_order_id,
+            "submission_state": "UNKNOWN",
             "paper_only": True,
             "live_execution": False,
+            "manual_reconciliation_required": True,
         }
+
+    broker_order_id = getattr(submitted, "id", None)
+
+    if not broker_order_id:
+        _update_submission(
+            client_order_id,
+            "UNKNOWN",
+            error="Broker response did not contain an order ID.",
+        )
+
+        return {
+            "success": False,
+            "error": "Broker response is incomplete. Reconciliation required.",
+            "client_order_id": client_order_id,
+            "submission_state": "UNKNOWN",
+            "paper_only": True,
+            "live_execution": False,
+            "manual_reconciliation_required": True,
+        }
+
+    broker_order_id = str(broker_order_id)
+
+    guard_update = _update_submission(
+        client_order_id,
+        "SUBMITTED",
+        broker_order_id=broker_order_id,
+    )
 
     result = {
         "success": True,
         "symbol": symbol,
         "quantity": quantity,
         "side": "BUY",
-        "order_id": str(submitted.id),
-        "order_status": str(submitted.status),
+        "order_id": broker_order_id,
+        "client_order_id": client_order_id,
+        "order_status": str(
+            getattr(submitted, "status", "UNKNOWN")
+        ),
         "order_type": "BRACKET",
         "stop_loss_price": validated_plan["stop_loss_price"],
         "take_profit_price": validated_plan["take_profit_price"],
+        "submission_state": "SUBMITTED",
         "paper_only": True,
         "live_execution": False,
         "ledger_saved": False,
     }
+
+    if guard_update.get("updated") is not True:
+        result["guard_warning"] = (
+            "Broker accepted the order, but submission state "
+            "could not be updated. Do not retry."
+        )
 
     try:
         from src.paper_trade_ledger import record_paper_order
