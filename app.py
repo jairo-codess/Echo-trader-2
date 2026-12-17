@@ -30,7 +30,7 @@ from src.safety_report import build_safety_report
 from src.safety_dashboard import render_safety_dashboard
 from src.safety_logger import record_safety_event
 from src.safety_history import get_safety_history_summary
-
+from src.paper_dashboard import render_paper_dashboard
 
 # --------------------------------------------------
 # PAGE
@@ -1277,3 +1277,10 @@ st.caption(
     "ECHO BACKTESTING: SIMULATION ONLY — "
     "Historical performance does not guarantee future results."
 )
+st.divider()
+
+with st.expander(
+    "ECHO PAPER TRADING MONITOR",
+    expanded=False,
+):
+    render_paper_dashboard()
