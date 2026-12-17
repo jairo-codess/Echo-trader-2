@@ -1,0 +1,152 @@
+
+import math
+
+from src.paper_executor import get_paper_client
+
+
+STOP_PERCENT = 0.01
+TARGET_PERCENT = 0.02
+PRICE_TOLERANCE = 0.01
+
+
+def _number(value):
+    try:
+        result = float(value)
+        if math.isfinite(result) and result > 0:
+            return result
+    except (TypeError, ValueError):
+        pass
+
+    return None
+
+
+def _normalize(value):
+    return str(value or "").lower().split(".")[-1]
+
+
+def _get_order_legs(order):
+    legs = getattr(order, "legs", None)
+    return list(legs or [])
+
+
+def inspect_filled_paper_order(order_id):
+    """
+    Read-only inspection of a paper order.
+
+    Calculates protective prices from the broker-reported
+    average fill price and compares them with existing
+    bracket legs.
+
+    This function never submits or modifies orders.
+    """
+
+    if not order_id:
+        return {
+            "approved": False,
+            "status": "BLOCKED",
+            "reason": "Missing order ID.",
+            "paper_only": True,
+        }
+
+    try:
+        client = get_paper_client()
+        order = client.get_order_by_id(str(order_id))
+
+        status = _normalize(getattr(order, "status", ""))
+        filled_quantity = _number(
+            getattr(order, "filled_qty", None)
+        )
+        fill_price = _number(
+            getattr(order, "filled_avg_price", None)
+        )
+
+        if status != "filled":
+            return {
+                "approved": False,
+                "status": "NOT_FILLED",
+                "broker_status": status,
+                "reason": "Order is not fully filled.",
+                "paper_only": True,
+            }
+
+        if not filled_quantity or not fill_price:
+            return {
+                "approved": False,
+                "status": "INVALID_FILL",
+                "reason": "Broker fill quantity or average price is missing.",
+                "paper_only": True,
+            }
+
+        expected_stop = round(
+            fill_price * (1 - STOP_PERCENT), 2
+        )
+
+        expected_target = round(
+            fill_price * (1 + TARGET_PERCENT), 2
+        )
+
+        legs = _get_order_legs(order)
+
+        stop_price = None
+        target_price = None
+
+        for leg in legs:
+            order_type = _normalize(
+                getattr(leg, "type", "")
+            )
+
+            if "stop" in order_type:
+                stop_price = _number(
+                    getattr(leg, "stop_price", None)
+                )
+
+            elif "limit" in order_type:
+                target_price = _number(
+                    getattr(leg, "limit_price", None)
+                )
+
+        stop_matches = (
+            stop_price is not None
+            and abs(stop_price - expected_stop) <= PRICE_TOLERANCE
+        )
+
+        target_matches = (
+            target_price is not None
+            and abs(target_price - expected_target) <= PRICE_TOLERANCE
+        )
+
+        protection_verified = (
+            len(legs) == 2
+            and stop_matches
+            and target_matches
+        )
+
+        return {
+            "approved": protection_verified,
+            "status": (
+                "PROTECTION_VERIFIED"
+                if protection_verified
+                else "PROTECTION_REVIEW_REQUIRED"
+            ),
+            "order_id": str(order_id),
+            "filled_quantity": filled_quantity,
+            "average_fill_price": fill_price,
+            "expected_stop_price": expected_stop,
+            "expected_target_price": expected_target,
+            "broker_stop_price": stop_price,
+            "broker_target_price": target_price,
+            "stop_matches": stop_matches,
+            "target_matches": target_matches,
+            "protective_legs_found": len(legs),
+            "paper_only": True,
+            "live_execution": False,
+            "automatic_order_changes": False,
+        }
+
+    except Exception as exc:
+        return {
+            "approved": False,
+            "status": "INSPECTION_FAILED",
+            "reason": str(exc),
+            "paper_only": True,
+        }
