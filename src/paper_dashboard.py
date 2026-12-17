@@ -3,6 +3,7 @@ import streamlit as st
 
 from src.paper_monitor import get_paper_monitoring_report
 from src.paper_reconciliation import reconcile_paper_orders
+from src.paper_account_state import get_paper_account_state
 
 
 def _show_section(title, value):
@@ -30,6 +31,48 @@ def render_paper_dashboard():
     ):
         st.rerun()
 
+    # Account snapshot
+    st.subheader("ACCOUNT RISK SNAPSHOT")
+
+    account_state = get_paper_account_state()
+
+    if account_state.get("success") is True:
+        col1, col2 = st.columns(2)
+
+        col1.metric(
+            "Account Equity",
+            f'${account_state["equity"]:,.2f}',
+        )
+
+        col2.metric(
+            "Buying Power",
+            f'${account_state["buying_power"]:,.2f}',
+        )
+
+        col1.metric(
+            "Daily Reference Equity",
+            f'${account_state["daily_start_equity"]:,.2f}',
+        )
+
+        col2.metric(
+            "Paper Trades Today",
+            account_state["trades_today"],
+        )
+
+        st.caption(
+            "Daily reference uses previous-close equity, "
+            "not a saved start-of-day snapshot."
+        )
+
+    else:
+        st.error(
+            "Account snapshot unavailable: "
+            + account_state.get("error", "Unknown error")
+        )
+
+    st.divider()
+
+    # Broker monitoring
     try:
         report = get_paper_monitoring_report()
 
@@ -58,11 +101,6 @@ def render_paper_dashboard():
         _show_section(
             "BROKER ORDER HISTORY",
             report.get("orders", []),
-        )
-
-        _show_section(
-            "MONITORING DETAILS",
-            report,
         )
 
     except Exception as exc:
