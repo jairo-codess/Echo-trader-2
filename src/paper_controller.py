@@ -7,6 +7,7 @@ from src.paper_daily_lock import enforce_daily_loss_lock
 from src.paper_account_state import get_paper_account_state
 from src.paper_exit_plan import build_paper_exit_plan
 from src.paper_market_guard import validate_current_paper_market
+from src.paper_signal_guard import validate_signal_freshness
 from src.final_approval import APPROVAL_MAX_AGE_SECONDS
 
 
@@ -43,6 +44,7 @@ def validate_approval_freshness(approval):
             }
 
         approved_at = approved_at.astimezone(timezone.utc)
+
         age = (
             datetime.now(timezone.utc) - approved_at
         ).total_seconds()
@@ -84,9 +86,27 @@ def prepare_paper_trade(
     trades_today,
 ):
     if not isinstance(opportunity, dict):
-        return {"approved": False, "reason": "Invalid opportunity."}
+        return {
+            "approved": False,
+            "reason": "Invalid opportunity.",
+        }
 
-    approval_check = validate_approval_freshness(final_approval)
+    # Validate scanner signal freshness.
+    freshness = validate_signal_freshness(opportunity)
+
+    if freshness.get("approved") is not True:
+        return {
+            "approved": False,
+            "reason": freshness.get(
+                "reason",
+                "Signal freshness check failed.",
+            ),
+            "signal_freshness": freshness,
+        }
+
+    approval_check = validate_approval_freshness(
+        final_approval
+    )
 
     if approval_check.get("approved") is not True:
         return {
@@ -95,24 +115,42 @@ def prepare_paper_trade(
         }
 
     if not isinstance(market_status, dict):
-        return {"approved": False, "reason": "Missing market status."}
+        return {
+            "approved": False,
+            "reason": "Missing market status.",
+        }
 
     if market_status.get("session") not in ("REG", "REGULAR"):
-        return {"approved": False, "reason": "Regular session not confirmed."}
+        return {
+            "approved": False,
+            "reason": "Regular session not confirmed.",
+        }
 
     signal = opportunity.get("result", opportunity)
 
     if not isinstance(signal, dict):
-        return {"approved": False, "reason": "Invalid signal."}
+        return {
+            "approved": False,
+            "reason": "Invalid signal.",
+        }
 
     if str(signal.get("decision", "")).upper() != "LONG":
-        return {"approved": False, "reason": "Only LONG trades are supported."}
+        return {
+            "approved": False,
+            "reason": "Only LONG trades are supported.",
+        }
 
-    symbol = str(signal.get("symbol", "")).strip().upper()
+    symbol = str(
+        signal.get("symbol", "")
+    ).strip().upper()
+
     entry_price = signal.get("price")
 
     if not symbol or not symbol.isalnum():
-        return {"approved": False, "reason": "Invalid symbol."}
+        return {
+            "approved": False,
+            "reason": "Invalid symbol.",
+        }
 
     try:
         entry_price = float(entry_price)
@@ -121,7 +159,10 @@ def prepare_paper_trade(
             raise ValueError()
 
     except (TypeError, ValueError):
-        return {"approved": False, "reason": "Invalid entry price."}
+        return {
+            "approved": False,
+            "reason": "Invalid entry price.",
+        }
 
     preflight = run_paper_preflight(
         equity=equity,
@@ -136,7 +177,10 @@ def prepare_paper_trade(
     if preflight.get("approved") is not True:
         return {
             "approved": False,
-            "reason": preflight.get("reason", "Preflight rejected."),
+            "reason": preflight.get(
+                "reason",
+                "Preflight rejected.",
+            ),
             "preflight": preflight,
         }
 
@@ -145,10 +189,16 @@ def prepare_paper_trade(
         current_equity,
     )
 
-    if lock.get("success") is not True or lock.get("locked") is True:
+    if (
+        lock.get("success") is not True
+        or lock.get("locked") is True
+    ):
         return {
             "approved": False,
-            "reason": lock.get("reason", "Daily loss lock active."),
+            "reason": lock.get(
+                "reason",
+                "Daily loss lock active.",
+            ),
         }
 
     exit_plan = build_paper_exit_plan(
@@ -161,7 +211,10 @@ def prepare_paper_trade(
     if exit_plan.get("approved") is not True:
         return {
             "approved": False,
-            "reason": exit_plan.get("reason", "Exit plan rejected."),
+            "reason": exit_plan.get(
+                "reason",
+                "Exit plan rejected.",
+            ),
         }
 
     return {
@@ -170,6 +223,8 @@ def prepare_paper_trade(
         "entry_price": entry_price,
         "approval": final_approval,
         "exit_plan": exit_plan,
+        "signal_timestamp": freshness["timestamp_utc"],
+        "signal_freshness": freshness,
         "market_is_open": True,
         "daily_start_equity": daily_start_equity,
         "paper_only": True,
@@ -189,15 +244,38 @@ def execute_prepared_paper_trade(
         }
 
     if not isinstance(prepared, dict):
-        return {"success": False, "error": "Invalid prepared trade."}
+        return {
+            "success": False,
+            "error": "Invalid prepared trade.",
+        }
 
     if prepared.get("approved") is not True:
-        return {"success": False, "error": "Trade was not approved."}
+        return {
+            "success": False,
+            "error": "Trade was not approved.",
+        }
 
     if prepared.get("paper_only") is not True:
-        return {"success": False, "error": "Paper-only check failed."}
+        return {
+            "success": False,
+            "error": "Paper-only check failed.",
+        }
 
-    # Reject missing, invalid, or expired approval.
+    # Revalidate the original scanner signal timestamp.
+    signal_check = validate_signal_freshness({
+        "timestamp": prepared.get("signal_timestamp")
+    })
+
+    if signal_check.get("approved") is not True:
+        return {
+            "success": False,
+            "error": signal_check.get(
+                "reason",
+                "Signal is stale or invalid.",
+            ),
+            "paper_only": True,
+        }
+
     approval_check = validate_approval_freshness(
         prepared.get("approval")
     )
@@ -225,7 +303,21 @@ def execute_prepared_paper_trade(
             "paper_only": True,
         }
 
-    # Refresh market session immediately before execution.
+    # Ensure the exit plan belongs to this exact entry price.
+    try:
+        entry_price = float(prepared["entry_price"])
+        exit_entry_price = float(exit_plan["entry_price"])
+
+        if entry_price <= 0 or exit_entry_price != entry_price:
+            raise ValueError()
+
+    except (KeyError, TypeError, ValueError):
+        return {
+            "success": False,
+            "error": "Entry price and exit plan do not match.",
+            "paper_only": True,
+        }
+
     market_check = validate_current_paper_market()
 
     if market_check.get("approved") is not True:
@@ -238,13 +330,15 @@ def execute_prepared_paper_trade(
             "paper_only": True,
         }
 
-    # Fetch fresh broker account data.
     account = get_paper_account_state()
 
     if account.get("success") is not True:
         return {
             "success": False,
-            "error": account.get("error", "Account refresh failed."),
+            "error": account.get(
+                "error",
+                "Account refresh failed.",
+            ),
             "paper_only": True,
         }
 
@@ -266,11 +360,10 @@ def execute_prepared_paper_trade(
             "paper_only": True,
         }
 
-    # Recalculate position size using fresh account values.
     preflight = run_paper_preflight(
         equity=account["equity"],
         buying_power=account["buying_power"],
-        entry_price=prepared["entry_price"],
+        entry_price=entry_price,
         daily_start_equity=account["daily_start_equity"],
         current_equity=account["current_equity"],
         trades_today=account["trades_today"],
@@ -287,7 +380,21 @@ def execute_prepared_paper_trade(
             "paper_only": True,
         }
 
-    # Recheck approval age and market session just before submission.
+    # Final checks immediately before paper submission.
+    signal_check = validate_signal_freshness({
+        "timestamp": prepared.get("signal_timestamp")
+    })
+
+    if signal_check.get("approved") is not True:
+        return {
+            "success": False,
+            "error": signal_check.get(
+                "reason",
+                "Signal expired before submission.",
+            ),
+            "paper_only": True,
+        }
+
     approval_check = validate_approval_freshness(
         prepared.get("approval")
     )
