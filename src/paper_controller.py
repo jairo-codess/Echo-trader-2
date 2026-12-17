@@ -4,6 +4,7 @@ from src.paper_executor import submit_paper_order
 from src.paper_daily_lock import enforce_daily_loss_lock
 from src.paper_account_state import get_paper_account_state
 from src.paper_exit_plan import build_paper_exit_plan
+from src.paper_market_guard import validate_current_paper_market
 
 
 def prepare_paper_trade(
@@ -126,9 +127,32 @@ def execute_prepared_paper_trade(
     if prepared.get("paper_only") is not True:
         return {"success": False, "error": "Paper-only check failed."}
 
-    if prepared.get("market_is_open") is not True:
-        return {"success": False, "error": "Market session not confirmed."}
+    if not isinstance(prepared.get("approval"), dict):
+        return {"success": False, "error": "Missing final approval."}
 
+    if prepared["approval"].get("approved") is not True:
+        return {"success": False, "error": "Final approval is invalid."}
+
+    if not isinstance(prepared.get("exit_plan"), dict):
+        return {"success": False, "error": "Missing protective exit plan."}
+
+    if prepared["exit_plan"].get("approved") is not True:
+        return {"success": False, "error": "Protective exit plan is invalid."}
+
+    # Refresh market status immediately before execution.
+    market_check = validate_current_paper_market()
+
+    if market_check.get("approved") is not True:
+        return {
+            "success": False,
+            "error": market_check.get(
+                "reason",
+                "Current market validation failed.",
+            ),
+            "paper_only": True,
+        }
+
+    # Fetch fresh broker account data.
     account = get_paper_account_state()
 
     if account.get("success") is not True:
@@ -150,6 +174,7 @@ def execute_prepared_paper_trade(
             "paper_only": True,
         }
 
+    # Recalculate position size using fresh account values.
     preflight = run_paper_preflight(
         equity=account["equity"],
         buying_power=account["buying_power"],
@@ -164,6 +189,19 @@ def execute_prepared_paper_trade(
         return {
             "success": False,
             "error": preflight.get("reason", "Fresh preflight rejected."),
+            "paper_only": True,
+        }
+
+    # Recheck market session immediately before broker submission.
+    final_market_check = validate_current_paper_market()
+
+    if final_market_check.get("approved") is not True:
+        return {
+            "success": False,
+            "error": final_market_check.get(
+                "reason",
+                "Final market validation failed.",
+            ),
             "paper_only": True,
         }
 
