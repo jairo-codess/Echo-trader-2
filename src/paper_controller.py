@@ -3,6 +3,7 @@ from src.paper_preflight import run_paper_preflight
 from src.paper_executor import submit_paper_order
 from src.paper_daily_lock import enforce_daily_loss_lock
 from src.paper_account_state import get_paper_account_state
+from src.paper_exit_plan import build_paper_exit_plan
 
 
 def prepare_paper_trade(
@@ -79,11 +80,25 @@ def prepare_paper_trade(
             "reason": lock.get("reason", "Daily loss lock active."),
         }
 
+    exit_plan = build_paper_exit_plan(
+        entry_price=entry_price,
+        side="LONG",
+        stop_percent=0.01,
+        target_percent=0.02,
+    )
+
+    if exit_plan.get("approved") is not True:
+        return {
+            "approved": False,
+            "reason": exit_plan.get("reason", "Exit plan rejected."),
+        }
+
     return {
         "approved": True,
         "symbol": symbol,
         "entry_price": entry_price,
         "approval": final_approval,
+        "exit_plan": exit_plan,
         "market_is_open": True,
         "daily_start_equity": daily_start_equity,
         "paper_only": True,
@@ -114,7 +129,6 @@ def execute_prepared_paper_trade(
     if prepared.get("market_is_open") is not True:
         return {"success": False, "error": "Market session not confirmed."}
 
-    # Fetch fresh broker account data immediately before execution.
     account = get_paper_account_state()
 
     if account.get("success") is not True:
@@ -136,7 +150,6 @@ def execute_prepared_paper_trade(
             "paper_only": True,
         }
 
-    # Recalculate quantity using fresh account values.
     preflight = run_paper_preflight(
         equity=account["equity"],
         buying_power=account["buying_power"],
@@ -159,4 +172,5 @@ def execute_prepared_paper_trade(
         quantity=preflight["quantity"],
         approval=prepared["approval"],
         market_is_open=True,
+        exit_plan=prepared["exit_plan"],
     )
