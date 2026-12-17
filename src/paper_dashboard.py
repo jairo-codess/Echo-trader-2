@@ -4,6 +4,7 @@ import streamlit as st
 from src.paper_monitor import get_paper_monitoring_report
 from src.paper_reconciliation import reconcile_paper_orders
 from src.paper_account_state import get_paper_account_state
+from src.paper_bracket_verifier import verify_paper_bracket
 
 
 def _show_section(title, value):
@@ -60,8 +61,9 @@ def render_paper_dashboard():
         )
 
         st.caption(
-            "Daily reference uses previous-close equity, "
-            "not a saved start-of-day snapshot."
+            "Daily reference is saved on the first account-state "
+            "check for the calendar day. It is not guaranteed to "
+            "represent market-open equity."
         )
 
     else:
@@ -107,6 +109,73 @@ def render_paper_dashboard():
         st.error(f"Paper monitoring error: {exc}")
 
     st.divider()
+
+    # Bracket verification
+    st.subheader("BRACKET PROTECTION CHECK")
+
+    st.caption(
+        "Read-only broker verification. Enter a paper order ID "
+        "to inspect its attached stop-loss and take-profit legs."
+    )
+
+    order_id = st.text_input(
+        "Alpaca paper order ID",
+        key="echo_bracket_order_id",
+        placeholder="Paste broker order ID",
+    ).strip()
+
+    if st.button(
+        "VERIFY BRACKET PROTECTION",
+        key="echo_verify_bracket",
+    ):
+        if not order_id:
+            st.warning("Enter an order ID first.")
+
+        else:
+            with st.spinner("Checking broker order and exit legs..."):
+                result = verify_paper_bracket(order_id)
+
+            if not isinstance(result, dict):
+                st.error("Invalid bracket verification response.")
+
+            elif result.get("verified") is True:
+                st.success("Both protective bracket legs were found.")
+
+                st.metric(
+                    "Broker Order Status",
+                    result.get("order_status", "Unknown"),
+                )
+
+                st.metric(
+                    "Filled Quantity",
+                    result.get("filled_quantity") or "Not filled",
+                )
+
+                st.metric(
+                    "Average Fill Price",
+                    result.get("filled_average_price") or "Unavailable",
+                )
+
+                st.write("Stop-loss leg:", result.get("stop_found"))
+                st.write("Take-profit leg:", result.get("target_found"))
+
+            else:
+                st.error(
+                    result.get(
+                        "reason",
+                        "Bracket protection could not be verified.",
+                    )
+                )
+
+                if result.get("legs_found") is not None:
+                    st.write(
+                        "Protective legs found:",
+                        result["legs_found"],
+                    )
+
+    st.divider()
+
+    # Order reconciliation
     st.subheader("ORDER RECONCILIATION")
 
     if st.button(
