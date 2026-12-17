@@ -1,5 +1,6 @@
 
 from src.paper_controller import prepare_paper_trade
+from src.paper_signal_guard import validate_signal_freshness
 
 
 def prepare_scanner_opportunities(
@@ -14,7 +15,8 @@ def prepare_scanner_opportunities(
 ):
     """
     Connects scanner results to paper-trade preflight.
-    Preparation only. No broker orders are submitted.
+    Rejects stale signals before preparation.
+    No broker orders are submitted.
     """
 
     if not isinstance(opportunities, list):
@@ -59,6 +61,20 @@ def prepare_scanner_opportunities(
             })
             continue
 
+        freshness = validate_signal_freshness(opportunity)
+
+        if freshness.get("approved") is not True:
+            rejected.append({
+                "symbol": symbol,
+                "reason": freshness.get(
+                    "reason",
+                    "Signal freshness check failed."
+                ),
+                "signal_status": freshness.get("status"),
+                "signal_age_seconds": freshness.get("age_seconds"),
+            })
+            continue
+
         approval = approvals.get(symbol)
 
         if not isinstance(approval, dict):
@@ -80,6 +96,7 @@ def prepare_scanner_opportunities(
         )
 
         if result.get("approved") is True:
+            result["signal_freshness"] = freshness
             prepared.append(result)
         else:
             rejected.append({
