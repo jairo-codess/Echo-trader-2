@@ -1,4 +1,5 @@
 
+import math
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -94,18 +95,24 @@ def activate_daily_lock(reason):
 
         return {
             "success": True,
+            "approved": False,
             "locked": True,
             "reason": str(reason),
             "locked_at": locked_at,
             "trading_date": trading_date,
+            "paper_only": True,
+            "live_execution": False,
         }
 
     except Exception as exc:
         return {
             "success": False,
+            "approved": False,
             "locked": True,
             "reason": f"Could not save daily lock: {exc}",
             "trading_date": trading_date,
+            "paper_only": True,
+            "live_execution": False,
         }
 
 
@@ -114,19 +121,44 @@ def enforce_daily_loss_lock(
     current_equity,
 ):
     try:
+        if (
+            isinstance(starting_equity, bool)
+            or isinstance(current_equity, bool)
+        ):
+            raise ValueError("Boolean equity values are invalid.")
+
         starting = float(starting_equity)
         current = float(current_equity)
 
-        if starting <= 0 or current < 0:
+        if (
+            not math.isfinite(starting)
+            or not math.isfinite(current)
+            or starting <= 0
+            or current < 0
+        ):
             raise ValueError("Invalid equity values.")
 
         existing = get_daily_lock_status()
 
-        if existing.get("success") is not True:
-            return existing
+        if not isinstance(existing, dict):
+            raise ValueError("Invalid daily lock response.")
+
+        if existing.get("success") is False:
+            return {
+                **existing,
+                "approved": False,
+                "locked": True,
+                "paper_only": True,
+                "live_execution": False,
+            }
 
         if existing.get("locked") is True:
-            return existing
+            return {
+                **existing,
+                "approved": False,
+                "paper_only": True,
+                "live_execution": False,
+            }
 
         loss_percent = max(
             0.0,
@@ -141,14 +173,20 @@ def enforce_daily_loss_lock(
 
         return {
             "success": True,
+            "approved": True,
             "locked": False,
             "loss_percent": loss_percent,
             "trading_date": _trading_date(),
+            "paper_only": True,
+            "live_execution": False,
         }
 
     except Exception as exc:
         return {
             "success": False,
+            "approved": False,
             "locked": True,
             "reason": f"Daily loss check failed: {exc}",
+            "paper_only": True,
+            "live_execution": False,
         }
