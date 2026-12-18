@@ -22,6 +22,7 @@ from src.config import (
     ALPACA_SECRET_KEY,
 )
 from src.paper_asset_guard import validate_paper_asset
+from src.paper_market_guard import validate_current_paper_market
 from src.paper_trade_ledger import (
     reserve_paper_submission,
     update_paper_submission,
@@ -277,8 +278,23 @@ def submit_paper_order(
             "live_execution": False,
         }
 
-    # All failures before the broker submission are safely rejected.
+    # Re-check the authoritative market session immediately before
+    # broker preparation. The caller-supplied boolean is not sufficient.
     try:
+        market_check = validate_current_paper_market()
+        if (
+            not isinstance(market_check, dict)
+            or market_check.get("approved") is not True
+            or market_check.get("paper_only") is not True
+            or market_check.get("live_execution") is not False
+        ):
+            reason = (
+                market_check.get("reason", "Current market session is not approved.")
+                if isinstance(market_check, dict)
+                else "Current market validation returned an invalid response."
+            )
+            raise RuntimeError(reason)
+
         client = get_paper_client()
 
         asset_check = validate_paper_asset(
