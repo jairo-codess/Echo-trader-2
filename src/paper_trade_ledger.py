@@ -1,10 +1,12 @@
-
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from src.database import get_connection
 
 EASTERN = ZoneInfo("America/New_York")
+
+# These states describe the local submission guard, not broker order status.
+_ALLOWED_SUBMISSION_STATES = {"REJECTED", "UNKNOWN", "SUBMITTED"}
 
 
 def initialize_paper_ledger():
@@ -20,7 +22,146 @@ def initialize_paper_ledger():
                 timestamp TEXT NOT NULL
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS paper_submission_guard (
+                client_order_id TEXT PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                quantity REAL NOT NULL,
+                state TEXT NOT NULL,
+                broker_order_id TEXT,
+                error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
         conn.commit()
+
+
+def reserve_paper_submission(client_order_id, symbol, side, quantity):
+    """Atomically reserve an idempotency key before a paper broker call."""
+    client_order_id = str(client_order_id or "").strip()
+    symbol = str(symbol or "").strip().upper()
+    side = str(side or "").strip().upper()
+
+    try:
+        quantity = float(quantity)
+    except (TypeError, ValueError):
+        return {"reserved": False, "reason": "Invalid submission quantity."}
+
+    if (
+        not client_order_id
+        or not symbol
+        or not symbol.isalnum()
+        or side != "BUY"
+        or quantity <= 0
+    ):
+        return {"reserved": False, "reason": "Invalid paper submission details."}
+
+    initialize_paper_ledger()
+    timestamp = datetime.now(timezone.utc).isoformat()
+
+    try:
+        with get_connection() as conn:
+            # Serialize competing reservations so duplicate requests cannot
+            # both pass the existence check.
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT state FROM paper_submission_guard WHERE client_order_id = ?",
+                (client_order_id,),
+            ).fetchone()
+
+            if existing is not None:
+                return {
+                    "reserved": False,
+                    "duplicate": True,
+                    "state": existing["state"],
+                    "reason": (
+                        "This submission ID has already been reserved. "
+                        "Reconcile it before attempting anything else."
+                    ),
+                }
+
+            conn.execute("""
+                INSERT INTO paper_submission_guard
+                (client_order_id, symbol, side, quantity, state,
+                 created_at, updated_at)
+                VALUES (?, ?, ?, ?, 'RESERVED', ?, ?)
+            """, (
+                client_order_id, symbol, side, quantity, timestamp, timestamp,
+            ))
+            conn.commit()
+
+        return {
+            "reserved": True,
+            "duplicate": False,
+            "state": "RESERVED",
+            "client_order_id": client_order_id,
+        }
+    except Exception as exc:
+        return {
+            "reserved": False,
+            "duplicate": False,
+            "reason": f"Could not reserve paper submission: {exc}",
+        }
+
+
+def update_paper_submission(
+    client_order_id,
+    state,
+    broker_order_id=None,
+    error=None,
+):
+    """Move a reservation out of RESERVED exactly once; never reset it."""
+    client_order_id = str(client_order_id or "").strip()
+    state = str(state or "").strip().upper()
+
+    if not client_order_id or state not in _ALLOWED_SUBMISSION_STATES:
+        return {"updated": False, "error": "Invalid submission update."}
+
+    initialize_paper_ledger()
+    timestamp = datetime.now(timezone.utc).isoformat()
+
+    try:
+        with get_connection() as conn:
+            cursor = conn.execute("""
+                UPDATE paper_submission_guard
+                SET state = ?,
+                    broker_order_id = ?,
+                    error = ?,
+                    updated_at = ?
+                WHERE client_order_id = ? AND state = 'RESERVED'
+            """, (
+                state,
+                str(broker_order_id) if broker_order_id else None,
+                str(error)[:1000] if error else None,
+                timestamp,
+                client_order_id,
+            ))
+            conn.commit()
+
+            if cursor.rowcount == 1:
+                return {
+                    "updated": True,
+                    "state": state,
+                    "client_order_id": client_order_id,
+                }
+
+            existing = conn.execute(
+                "SELECT state FROM paper_submission_guard WHERE client_order_id = ?",
+                (client_order_id,),
+            ).fetchone()
+
+        if existing is None:
+            return {"updated": False, "error": "Submission reservation not found."}
+
+        return {
+            "updated": False,
+            "state": existing["state"],
+            "error": "Submission is no longer in RESERVED state; no overwrite was made.",
+        }
+    except Exception as exc:
+        return {"updated": False, "error": str(exc)}
 
 
 def record_paper_order(order):
