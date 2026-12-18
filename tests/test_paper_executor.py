@@ -19,10 +19,13 @@ def valid_approval():
 
 def valid_exit_plan():
     return {
-        "entry_price": 100.0,
-        "stop_price": 98.0,
-        "target_price": 104.0,
+        "approved": True,
         "paper_only": True,
+        "live_execution": False,
+        "symbol_side": "LONG",
+        "entry_price": 100.0,
+        "stop_loss_price": 98.0,
+        "take_profit_price": 104.0,
     }
 
 
@@ -71,19 +74,25 @@ def mock_submission_guard():
 
 
 def test_exit_plan_rejects_missing_plan():
-    result = validate_exit_plan(None)
+    result, error = validate_exit_plan(None)
 
-    assert result["valid"] is False
+    assert result is None
+    assert error
 
 
 def test_exit_plan_rejects_invalid_prices():
-    result = validate_exit_plan({
+    result, error = validate_exit_plan({
+        "approved": True,
+        "paper_only": True,
+        "live_execution": False,
+        "symbol_side": "LONG",
         "entry_price": 100,
-        "stop_price": 105,
-        "target_price": 104,
+        "stop_loss_price": 105,
+        "take_profit_price": 104,
     })
 
-    assert result["valid"] is False
+    assert result is None
+    assert error
 
 
 def test_order_rejects_missing_symbol():
@@ -204,7 +213,7 @@ def test_broker_error_marks_submission_unknown():
 
     with (
         patch("src.paper_executor.get_paper_client", return_value=client),
-        patch("src.paper_executor.validate_paper_asset", return_value=True),
+        patch("src.paper_executor.validate_paper_asset", return_value={"approved": True}),
         reserve_patch,
         update_patch as update,
     ):
@@ -238,7 +247,7 @@ def test_order_rejects_existing_position():
 
     with (
         patch("src.paper_executor.get_paper_client", return_value=client),
-        patch("src.paper_executor.validate_paper_asset", return_value=True),
+        patch("src.paper_executor.validate_paper_asset", return_value={"approved": True}),
         reserve_patch,
         update_patch,
     ):
@@ -267,7 +276,7 @@ def test_order_rejects_existing_open_order():
 
     with (
         patch("src.paper_executor.get_paper_client", return_value=client),
-        patch("src.paper_executor.validate_paper_asset", return_value=True),
+        patch("src.paper_executor.validate_paper_asset", return_value={"approved": True}),
         reserve_patch,
         update_patch,
     ):
