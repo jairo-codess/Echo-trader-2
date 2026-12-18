@@ -1,4 +1,3 @@
-
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -227,14 +226,10 @@ def test_broker_error_marks_submission_unknown():
 
     assert result["success"] is False
     assert result["manual_reconciliation_required"] is True
-
-    states = [
-        call.args[1]
-        for call in update.call_args_list
-        if len(call.args) > 1
-    ]
-
-    assert "UNKNOWN" in states
+    assert result["submission_state"] == "UNKNOWN"
+    update.assert_called_once()
+    assert update.call_args.kwargs["state"] == "UNKNOWN"
+    assert update.call_args.kwargs["error"] == "Broker timeout"
 
 
 def test_order_rejects_existing_position():
