@@ -7,6 +7,19 @@ import pytest
 from src.paper_executor import submit_paper_order, validate_exit_plan
 
 
+@pytest.fixture(autouse=True)
+def approved_market_guard(monkeypatch):
+    monkeypatch.setattr(
+        "src.paper_executor.validate_current_paper_market",
+        lambda: {
+            "approved": True,
+            "session": "REGULAR",
+            "paper_only": True,
+            "live_execution": False,
+        },
+    )
+
+
 def valid_approval():
     return {
         "approved": True,
@@ -146,6 +159,38 @@ def test_order_rejects_missing_approval_timestamp():
     )
 
     assert result["success"] is False
+
+
+def test_order_rejects_market_guard_failure(monkeypatch):
+    monkeypatch.setattr(
+        "src.paper_executor.validate_current_paper_market",
+        lambda: {
+            "approved": False,
+            "reason": "Regular market session is not active.",
+            "paper_only": True,
+            "live_execution": False,
+        },
+    )
+
+    client = make_client()
+    reserve_patch, update_patch = mock_submission_guard()
+
+    with (
+        patch("src.paper_executor.get_paper_client", return_value=client),
+        reserve_patch,
+        update_patch,
+    ):
+        result = submit_paper_order(
+            symbol="AAPL",
+            quantity=1,
+            approval=valid_approval(),
+            market_is_open=True,
+            exit_plan=valid_exit_plan(),
+        )
+
+    assert result["success"] is False
+    assert "Regular market session is not active" in result["error"]
+    client.submit_order.assert_not_called()
 
 
 def test_order_rejects_closed_market():
