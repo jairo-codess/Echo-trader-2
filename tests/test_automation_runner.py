@@ -17,6 +17,7 @@ def test_scan_cycle_skips_when_market_closed(monkeypatch):
 
     assert result["success"] is True
     assert result["scanned"] is False
+    assert result["symbols_scanned"] == 0
     assert result["orders_submitted"] is False
 
 
@@ -33,6 +34,7 @@ def test_scan_cycle_scans_during_regular_session(monkeypatch):
         runner, "rank_opportunities",
         lambda results, market: {
             "all_results": results,
+            "ranked": [],
             "qualified_count": 0,
             "status": "NO QUALIFIED OPPORTUNITIES",
         },
@@ -44,9 +46,38 @@ def test_scan_cycle_scans_during_regular_session(monkeypatch):
 
     assert result["success"] is True
     assert result["scanned"] is True
+    assert result["symbols_scanned"] == 1
     assert result["qualified_count"] == 0
+    assert result["duration_seconds"] >= 0
     assert result["orders_submitted"] is False
     assert result["paper_only"] is True
+
+
+def test_provider_reg_alias_is_normalized_before_scanning(monkeypatch):
+    monkeypatch.setattr(
+        runner, "get_market_status",
+        lambda: {"session": "REG"},
+    )
+    seen = {}
+    monkeypatch.setattr(
+        runner, "scan_watchlist",
+        lambda market: seen.update(market=market) or [],
+    )
+    monkeypatch.setattr(
+        runner, "rank_opportunities",
+        lambda results, market: {
+            "all_results": [],
+            "ranked": [],
+            "qualified_count": 0,
+            "status": "NO QUALIFIED OPPORTUNITIES",
+        },
+    )
+    monkeypatch.setattr(runner, "log_event", lambda *args, **kwargs: None)
+
+    result = runner.run_scan_cycle()
+
+    assert result["scanned"] is True
+    assert seen["market"]["session"] == "REGULAR"
 
 
 def test_scan_cycle_fails_closed_when_market_status_unknown(monkeypatch):
