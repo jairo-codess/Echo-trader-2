@@ -24,20 +24,32 @@ def scan_interval_seconds():
     return max(60, min(value, 3600))
 
 
+def normalize_market_status(status):
+    """Normalize provider session aliases before downstream validation."""
+    if not isinstance(status, dict):
+        return {"session": "UNKNOWN"}
+    normalized = dict(status)
+    session = str(normalized.get("session", "UNKNOWN")).strip().upper()
+    if session == "REG":
+        session = "REGULAR"
+    normalized["session"] = session or "UNKNOWN"
+    return normalized
+
+
 def _is_regular_session(status):
     return (
         isinstance(status, dict)
-        and str(status.get("session", "")).upper()
-        in ("REG", "REGULAR")
+        and str(status.get("session", "")).upper() == "REGULAR"
     )
 
 
 def run_scan_cycle():
     """Run one market check and, only in regular hours, one scan."""
     checked_at = datetime.now(timezone.utc).isoformat()
+    started = time.monotonic()
 
     try:
-        market = get_market_status()
+        market = normalize_market_status(get_market_status())
     except Exception as exc:
         market = {"session": "UNKNOWN", "message": str(exc)}
 
@@ -46,17 +58,18 @@ def run_scan_cycle():
             "success": True,
             "scanned": False,
             "reason": "Regular market session is not active.",
-            "session": (
-                market.get("session", "UNKNOWN")
-                if isinstance(market, dict) else "UNKNOWN"
-            ),
+            "session": market.get("session", "UNKNOWN"),
+            "symbols_scanned": 0,
+            "qualified_count": 0,
+            "duration_seconds": round(time.monotonic() - started, 3),
             "checked_at": checked_at,
             "paper_only": True,
             "orders_submitted": False,
         }
         try:
             log_event(
-                "Scheduled scan skipped: regular market session inactive.",
+                "Scheduled scan skipped: regular market session inactive "
+                f"(session={result['session']}).",
                 level="INFO",
             )
         except Exception:
@@ -67,6 +80,9 @@ def run_scan_cycle():
         raw_results = scan_watchlist(market)
         intelligence = rank_opportunities(raw_results, market)
         all_results = intelligence.get("all_results", raw_results)
+        symbols_scanned = sum(
+            1 for item in raw_results if isinstance(item, dict)
+        )
 
         for item in all_results:
             if not isinstance(item, dict):
@@ -86,12 +102,17 @@ def run_scan_cycle():
             "success": True,
             "scanned": True,
             "session": market.get("session", "UNKNOWN"),
+            "symbols_scanned": symbols_scanned,
             "qualified_count": int(
                 intelligence.get("qualified_count", 0) or 0
             ),
-            "ranking_status": intelligence.get(
-                "status", "UNKNOWN"
-            ),
+            "qualified_symbols": [
+                item.get("symbol", "UNKNOWN")
+                for item in intelligence.get("ranked", [])
+                if isinstance(item, dict)
+            ],
+            "ranking_status": intelligence.get("status", "UNKNOWN"),
+            "duration_seconds": round(time.monotonic() - started, 3),
             "checked_at": checked_at,
             "paper_only": True,
             "orders_submitted": False,
@@ -99,7 +120,9 @@ def run_scan_cycle():
         try:
             log_event(
                 "Scheduled market scan completed: "
-                f"{result['qualified_count']} qualified opportunities.",
+                f"{result['symbols_scanned']} symbols checked; "
+                f"{result['qualified_count']} qualified; "
+                f"{result['duration_seconds']}s.",
                 level="INFO",
             )
         except Exception:
@@ -118,6 +141,9 @@ def run_scan_cycle():
             "success": False,
             "scanned": False,
             "reason": str(exc),
+            "symbols_scanned": 0,
+            "qualified_count": 0,
+            "duration_seconds": round(time.monotonic() - started, 3),
             "checked_at": checked_at,
             "paper_only": True,
             "orders_submitted": False,
