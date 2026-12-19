@@ -1,0 +1,18 @@
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    ECHO_AUTO_SCAN_ENABLED=false \
+    ECHO_SCAN_INTERVAL_SECONDS=60 \
+    DATABASE_PATH=/app/data/echo.db
+
+WORKDIR /app
+
+COPY pyproject.toml ./
+COPY src ./src
+RUN python -m pip install --no-cache-dir --upgrade pip \
+    && python -m pip install --no-cache-dir .
+
+RUN mkdir -p /app/data
+
+CMD ["python", "-m", "src.automation_runner"]
