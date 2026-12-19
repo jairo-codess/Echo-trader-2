@@ -1,0 +1,54 @@
+name: ECHO Scheduled Market Scan
+
+on:
+  schedule:
+    # GitHub scheduled workflows run on UTC and may be delayed.
+    # Five-minute cadence is the practical free-tier compromise.
+    - cron: "*/5 * * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: echo-scheduled-market-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out ECHO
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ECHO dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install .
+
+      - name: Run one scan cycle (scan-only)
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          ECHO_MODE: paper
+          DATABASE_PATH: /tmp/echo-scan/echo.db
+        run: |
+          if [ -z "$ALPACA_API_KEY" ] || [ -z "$ALPACA_SECRET_KEY" ]; then
+            echo "::error::Add ALPACA_API_KEY and ALPACA_SECRET_KEY as GitHub Actions repository secrets before running scans."
+            exit 1
+          fi
+          python - <<'PY'
+          import json
+          from src.automation_runner import run_scan_cycle
+
+          result = run_scan_cycle()
+          print(json.dumps(result, indent=2))
+          if not result.get("success"):
+              raise SystemExit("ECHO scan cycle failed; see result above.")
+          PY
