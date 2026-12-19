@@ -116,3 +116,48 @@ def test_worker_requires_explicit_enable(monkeypatch):
         assert "disabled" in str(exc).lower()
     else:
         raise AssertionError("worker must remain disabled by default")
+
+def test_scan_cycle_fails_closed_when_market_status_provider_raises(monkeypatch):
+    monkeypatch.setattr(
+        runner, "get_market_status",
+        lambda: (_ for _ in ()).throw(RuntimeError("provider unavailable")),
+    )
+    monkeypatch.setattr(
+        runner, "scan_watchlist",
+        lambda market: (_ for _ in ()).throw(
+            AssertionError("scanner must not run when status provider fails")
+        ),
+    )
+    monkeypatch.setattr(runner, "log_event", lambda *args, **kwargs: None)
+
+    result = runner.run_scan_cycle()
+
+    assert result["success"] is True
+    assert result["scanned"] is False
+    assert result["session"] == "UNKNOWN"
+    assert result["orders_submitted"] is False
+
+
+def test_scan_cycle_reports_scanner_failure_without_orders(monkeypatch):
+    monkeypatch.setattr(
+        runner, "get_market_status",
+        lambda: {"session": "REGULAR"},
+    )
+    monkeypatch.setattr(
+        runner, "scan_watchlist",
+        lambda market: (_ for _ in ()).throw(RuntimeError("data provider failed")),
+    )
+    monkeypatch.setattr(runner, "log_event", lambda *args, **kwargs: None)
+
+    result = runner.run_scan_cycle()
+
+    assert result["success"] is False
+    assert result["scanned"] is False
+    assert "data provider failed" in result["reason"]
+    assert result["orders_submitted"] is False
+    assert result["paper_only"] is True
+
+
+def test_scan_interval_is_capped_at_one_hour(monkeypatch):
+    monkeypatch.setenv("ECHO_SCAN_INTERVAL_SECONDS", "999999")
+    assert runner.scan_interval_seconds() == 3600
